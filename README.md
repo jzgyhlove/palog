@@ -10,7 +10,7 @@ Go 单二进制实现的网络日志审计平台:接收 Panabit发送的日志,�
 - **协议解析**:支持 Panabit 文本日志(`dnsquery3` / `HTTP4` / `qqlogin3`)与 PNB 二进制 TLV 记录包(会话、流量统计),由真实抓包逆向验证
 - **多用户 RBAC**:`admin` / `user` 两种角色,普通用户按设备授权;用户可自助修改密码
 - **查询与统计**:仪表盘实时速率、日志类型分布、Top 域名/源 IP、24 小时趋势;日志查询支持全文搜索、设备/类型/时间/排序过滤与分页;系统概况与流量分析的长窗口(7/30 天)由按小时预聚合表加速
-- **数据保留**:按天自动清理过期日志与过期会话令牌
+- **数据保留**:按天自动清理过期日志与过期会话令牌;另可按**磁盘占用阈值**自动删除最早的日志(后台每 5 分钟检查一次,超限即按 `id` 从 oldest 开始删除并截断 WAL,防止日志写满磁盘)
 - **HTTPS 与访问防护**:内置 HTTPS——粘贴 PEM 证书链与私钥即可直接对外,无需反向代理;可选登录算术验证码防暴力破解;支持两步验证(2FA,基于 Google Authenticator 的 TOTP),用户可自助启用,管理员可对指定用户强制启用并一键重置
 - **安全**:密码 PBKDF2-SHA256 加盐存储;Bearer token 会话(12 小时);全程无明文凭据外泄
 - **零部署摩擦**:Web UI 通过 `go:embed` 打进二进制,无前端构建步骤
@@ -156,7 +156,7 @@ WantedBy=multi-user.target
 | 系统管理 → 运行状态 | 服务健康、各指标、当前监听设备 |
 | 系统管理 → 设备管理 | 增改删设备(名称/端口/启用);列表在「名称」与「端口」之间显示**在线灯**(绿 = 最近 60 秒内有数据,红 = 无数据、设备可能掉线,灰 = 已禁用),每 30 秒自动刷新 |
 | 系统管理 → 用户管理 | 创建/编辑/删除用户,分配角色与可访问设备;可勾选「强制两步验证」并要求其绑定、可一键「重置 2FA」;admin 不受设备限制 |
-| 系统管理 → 服务配置 | HTTP/HTTPS 协议、TLS 证书链与私钥(PEM)、登录算术验证码开关、数据保留天数、立即执行保留清理;协议或证书变更需重启生效 |
+| 系统管理 → 服务配置 | HTTP/HTTPS 协议、TLS 证书链与私钥(PEM)、登录算术验证码开关、数据保留天数、**磁盘占用阈值(%)**、立即执行保留清理、检查磁盘并清理;协议或证书变更需重启生效 |
 | 两步验证 | 顶部「两步验证」:自助启用/关闭 Google Authenticator(TOTP),扫码或手动录入密钥,关闭需当前密码 |
 | 修改密码 | 顶部「修改密码」:验证当前密码后设置新密码,并吊销其他会话(本会话保持) |
 
@@ -202,8 +202,9 @@ WantedBy=multi-user.target
 | GET | `/api/devices` | 登录 | 设备列表(按范围) |
 | PUT/DELETE | `/api/devices` `/api/devices/{id}` | admin | 设备管理 |
 | GET/PUT/DELETE | `/api/users` `/api/users/{id}` | admin | 用户管理;`PUT` 支持 `tfa_required` 与 `reset_tfa` |
-| GET/PUT | `/api/config` | admin | 服务配置(含 `tls`/`tls_cert`/`tls_key`/`captcha`);协议或证书变更返回 `restart_required:true` |
+| GET/PUT | `/api/config` | admin | 服务配置(含 `tls`/`tls_cert`/`tls_key`/`captcha`/`disk_threshold_pct`);协议或证书变更返回 `restart_required:true` |
 | POST | `/api/maintenance/retention` | admin | 立即执行保留清理 |
+| POST | `/api/maintenance/disk` | admin | 立即检查磁盘占用并按阈值清理最早日志 |
 
 完整契约与数据模型见 [`docs/API.md`](docs/API.md),PNB 协议逆向细节见 [`docs/PROTOCOL.md`](docs/PROTOCOL.md)。
 
@@ -258,6 +259,8 @@ bash deploy/e2e_check.sh <admin密码>
 - **如何开启 HTTPS?** 「系统管理 → 服务配置」把协议改为 HTTPS,粘贴 PEM 证书链(站点证书 + 中间 CA)与匹配私钥,保存后重启服务生效;启用后二进制直接监听 TLS,无需 Nginx 等反代。
 
 - **如何开关登录验证码?** 「系统管理 → 服务配置」勾选/取消「启用登录验证码」并保存,即时生效,无需重启。
+
+- **磁盘占用率如何控制?** 「系统管理 → 服务配置」中的「磁盘占用阈值(%)」为 `0` 时不启用;填入 `1-99` 后后台每 5 分钟检查一次数据库所在文件系统,一旦超过阈值即按日志 `id` 从 oldest 开始删除并同步清理预聚合桶,再截断 WAL。SQLite 删除后页会被 freelist 复用,**主数据库文件不会自动缩小**,只有 `PRAGMA auto_vacuum=INCREMENTAL` 配合 `incremental_vacuum` 或离线 `VACUUM` 才能真正回收文件体积;因此该功能的作用是**阻止数据库继续膨胀、避免写满磁盘**,而非立即释放已有空间。手动立即执行点「检查磁盘并清理」。
 
 - **用户丢了两步验证设备 / 管理员被锁?** 任一 admin 在「用户管理」对该用户点「重置 2FA」(`PUT /api/users/{id}` 传 `{"reset_tfa":true}`),即可清空其 TOTP 密钥,下次登录重新绑定。
 

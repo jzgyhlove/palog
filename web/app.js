@@ -1066,6 +1066,7 @@ async function refreshConfig() {
     cfgCache = cfg;
     $('c-http').value = cfg.http_addr || '';
     $('c-keep').value = cfg.retention_days != null ? cfg.retention_days : '';
+    $('c-disk-threshold').value = cfg.disk_threshold_pct != null ? cfg.disk_threshold_pct : 0;
     $('c-db').textContent = cfg.db_path || '-';
     $('c-proto').value = cfg.tls ? 'https' : 'http';
     $('c-captcha').checked = !!cfg.captcha;
@@ -1087,6 +1088,8 @@ $('c-proto').addEventListener('change', syncTLSFields);
 $('c-save').addEventListener('click', async () => {
   const http = $('c-http').value.trim() || (cfgCache ? cfgCache.http_addr : '');
   const keep = parseInt($('c-keep').value, 10) || (cfgCache ? cfgCache.retention_days : 30);
+  const diskRaw = parseInt($('c-disk-threshold').value, 10);
+  const disk = isNaN(diskRaw) ? (cfgCache ? cfgCache.disk_threshold_pct || 0 : 0) : Math.min(99, Math.max(0, diskRaw));
   const tlsOn = $('c-proto').value === 'https';
   const cert = $('c-cert').value.trim();
   const key = $('c-key').value.trim();
@@ -1094,6 +1097,7 @@ $('c-save').addEventListener('click', async () => {
   const body = {
     http_addr: http,
     retention_days: keep,
+    disk_threshold_pct: disk,
     tls: tlsOn,
     tls_cert: cert,
     tls_key: key,
@@ -1122,6 +1126,22 @@ $('c-retention').addEventListener('click', async () => {
     if (e.message !== 'unauthorized') toast('清理失败: ' + e.message, true);
   } finally {
     $('c-retention').disabled = false;
+  }
+});
+
+$('c-disk-clean').addEventListener('click', async () => {
+  $('c-disk-clean').disabled = true;
+  try {
+    const r = await api('/api/maintenance/disk', { method: 'POST' });
+    if (r.enabled) {
+      toast('磁盘占用 ' + r.usage_pct.toFixed(1) + '%（阈值 ' + r.threshold_pct + '%），删除 ' + r.deleted + ' 条最早日志');
+    } else {
+      toast('自动清理未启用（阈值为 0），当前磁盘占用 ' + r.usage_pct.toFixed(1) + '%');
+    }
+  } catch (e) {
+    if (e.message !== 'unauthorized') toast('磁盘清理失败: ' + e.message, true);
+  } finally {
+    $('c-disk-clean').disabled = false;
   }
 });
 

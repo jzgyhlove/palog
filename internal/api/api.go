@@ -89,6 +89,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/config", s.admin(s.handleConfigGet))
 	mux.HandleFunc("PUT /api/config", s.admin(s.handleConfigPut))
 	mux.HandleFunc("POST /api/maintenance/retention", s.admin(s.handleRetention))
+	mux.HandleFunc("POST /api/maintenance/disk", s.admin(s.handleDiskCleanup))
 	mux.Handle("/", staticAssets(http.FileServer(http.FS(web.FS))))
 	return logMiddleware(mux)
 }
@@ -818,8 +819,13 @@ func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleConfigPut(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad body: "+err.Error())
+		return
+	}
 	var in store.Config
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+	if err := json.Unmarshal(body, &in); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
 		return
 	}
@@ -835,6 +841,15 @@ func (s *Server) handleConfigPut(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.RetentionDays <= 0 {
 		in.RetentionDays = cur.RetentionDays
+	}
+	// 0 is a legitimate "disabled" value for the disk watchdog, so unlike the
+	// fields above it can only be back-filled when the key is truly absent —
+	// otherwise a partial PUT would silently switch the watchdog off.
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err == nil {
+		if _, ok := raw["disk_threshold_pct"]; !ok {
+			in.DiskThresholdPct = cur.DiskThresholdPct
+		}
 	}
 	restart := in.HTTPAddr != cur.HTTPAddr || in.TLS != cur.TLS ||
 		in.TLSCert != cur.TLSCert || in.TLSKey != cur.TLSKey
@@ -865,6 +880,27 @@ func (s *Server) handleRetention(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int64{"deleted": deleted})
+}
+
+// handleDiskCleanup runs the disk-quota watchdog on demand and reports the
+// observed filesystem usage so the admin can see whether the threshold bit.
+func (s *Server) handleDiskCleanup(w http.ResponseWriter, r *http.Request) {
+	cfg, err := s.Store.GetConfig(s.DBPath)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	usage, deleted, err := s.Store.ApplyDiskQuota(cfg.DiskThresholdPct)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"usage_pct":     usage,
+		"threshold_pct": cfg.DiskThresholdPct,
+		"deleted":       deleted,
+		"enabled":       cfg.DiskThresholdPct > 0,
+	})
 }
 
 // LoadAppNames reads the embedded web/app_names.json and installs it as the

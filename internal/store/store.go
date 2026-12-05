@@ -146,6 +146,11 @@ type Config struct {
 	RetentionDays int    `json:"retention_days"`
 	DBPath        string `json:"db_path"`
 
+	// DiskThresholdPct, when > 0, makes the watchdog prune the oldest logs
+	// once the filesystem holding the DB is more than this percent full.
+	// 0 disables the watchdog. It is hot-reloaded by the background ticker.
+	DiskThresholdPct int `json:"disk_threshold_pct"`
+
 	// TLS, TLSCert and TLSKey configure the console over HTTPS. When TLS is
 	// true the server terminates TLS in-process using the stored PEM
 	// certificate chain and private key; a change requires a restart.
@@ -1932,9 +1937,10 @@ func warmupAppidProbe(hour int64) string {
 // GetConfig loads config from kv with defaults; dbPath comes from the flag.
 func (s *Store) GetConfig(dbPath string) (Config, error) {
 	cfg := Config{
-		HTTPAddr:      ":8080",
-		RetentionDays: 30,
-		DBPath:        dbPath,
+		HTTPAddr:         ":8080",
+		RetentionDays:    30,
+		DBPath:           dbPath,
+		DiskThresholdPct: 0,
 	}
 	ctx, cancel := s.readCtx()
 	defer cancel()
@@ -1953,6 +1959,8 @@ func (s *Store) GetConfig(dbPath string) (Config, error) {
 			cfg.HTTPAddr = v
 		case "retention_days":
 			fmt.Sscanf(v, "%d", &cfg.RetentionDays)
+		case "disk_threshold_pct":
+			fmt.Sscanf(v, "%d", &cfg.DiskThresholdPct)
 		case "tls":
 			cfg.TLS = v == "1" || v == "true"
 		case "tls_cert":
@@ -1973,12 +1981,13 @@ func (s *Store) GetConfig(dbPath string) (Config, error) {
 // from the current row so a hand-written partial PUT cannot blank them.
 func (s *Store) SetConfig(c Config) error {
 	pairs := map[string]string{
-		"http_addr":      c.HTTPAddr,
-		"retention_days": strconv.Itoa(c.RetentionDays),
-		"tls":            boolKV(c.TLS),
-		"tls_cert":       c.TLSCert,
-		"tls_key":        c.TLSKey,
-		"captcha":        boolKV(c.Captcha),
+		"http_addr":         c.HTTPAddr,
+		"retention_days":    strconv.Itoa(c.RetentionDays),
+		"disk_threshold_pct": strconv.Itoa(c.DiskThresholdPct),
+		"tls":               boolKV(c.TLS),
+		"tls_cert":          c.TLSCert,
+		"tls_key":           c.TLSKey,
+		"captcha":           boolKV(c.Captcha),
 	}
 	for k, v := range pairs {
 		if _, err := s.db.Exec(
@@ -2022,6 +2031,123 @@ func (s *Store) ApplyRetention(retentionDays int) (int64, error) {
 		}
 		if _, err := tx.Exec("DELETE FROM agg_dim WHERE hour < ?", cutoff); err != nil {
 			return err
+		}
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+/* ---------------- disk quota ---------------- */
+
+// DiskUsagePct reports the used percentage of the filesystem holding the DB.
+func (s *Store) DiskUsagePct() (float64, error) {
+	return diskUsagePct(s.dbPath)
+}
+
+const (
+	diskQuotaBatch      = 20000 // rows per DELETE statement
+	diskQuotaMaxBatches = 25    // at most 500k rows per watchdog tick
+)
+
+// ApplyDiskQuota prunes the oldest log rows when the filesystem holding the DB
+// is above thresholdPct. It returns the usage after pruning and the number of
+// rows deleted. A threshold <= 0 disables the watchdog (no rows are deleted).
+//
+// SQLite reuses pages freed by DELETE, so pruning stops the DB file from growing
+// but does not shrink the main file; the WAL is checkpointed(TRUNCATE) afterwards
+// to hand the WAL file's space back to the filesystem. Reclaiming the main file
+// itself still requires an offline VACUUM.
+func (s *Store) ApplyDiskQuota(thresholdPct int) (float64, int64, error) {
+	usage, err := s.DiskUsagePct()
+	if err != nil {
+		return 0, 0, err
+	}
+	if thresholdPct <= 0 || usage <= float64(thresholdPct) {
+		return usage, 0, nil
+	}
+
+	var deleted int64
+	for batch := 0; batch < diskQuotaMaxBatches; batch++ {
+		n, err := s.pruneOldest(diskQuotaBatch)
+		if err != nil {
+			return usage, deleted, err
+		}
+		deleted += n
+		if n < diskQuotaBatch {
+			break // no more old rows to prune
+		}
+	}
+	if deleted > 0 {
+		// Must run outside a transaction. A busy read snapshot can make the
+		// checkpoint return busy; the caller logs it and retries next tick.
+		if _, err := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+			return usage, deleted, err
+		}
+		usage, err = s.DiskUsagePct()
+		if err != nil {
+			return usage, deleted, err
+		}
+	}
+	return usage, deleted, nil
+}
+
+// pruneOldest deletes at most limit rows with the smallest ids, together with
+// the rollup hour buckets that become empty as a result. Batches are capped so
+// a single watchdog tick cannot wipe out the whole history.
+func (s *Store) pruneOldest(limit int) (int64, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	var n int64
+	if err := s.writeTx(func(tx *sql.Tx) error {
+		rows, err := tx.Query(
+			"SELECT DISTINCT (ts / 3600) * 3600 AS hour FROM logs "+
+				"WHERE id IN (SELECT id FROM logs ORDER BY id LIMIT ?)", limit)
+		if err != nil {
+			return err
+		}
+		var hours []int64
+		for rows.Next() {
+			var h int64
+			if err := rows.Scan(&h); err != nil {
+				rows.Close()
+				return err
+			}
+			hours = append(hours, h)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+
+		res, err := tx.Exec("DELETE FROM logs WHERE id IN (SELECT id FROM logs ORDER BY id LIMIT ?)", limit)
+		if err != nil {
+			return err
+		}
+		m, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		n = m
+
+		// Only drop a rollup bucket once no surviving row remains in that
+		// hour; otherwise the aggregate would lose counts for those rows.
+		for _, h := range hours {
+			var one int
+			err := tx.QueryRow("SELECT 1 FROM logs WHERE ts >= ? AND ts < ? LIMIT 1", h, h+3600).Scan(&one)
+			if err == nil {
+				continue
+			}
+			if err != sql.ErrNoRows {
+				return err
+			}
+			if _, err := tx.Exec("DELETE FROM agg_hour WHERE hour = ?", h); err != nil {
+				return err
+			}
+			if _, err := tx.Exec("DELETE FROM agg_dim WHERE hour = ?", h); err != nil {
+				return err
+			}
 		}
 		return nil
 	}); err != nil {

@@ -160,6 +160,42 @@ func main() {
 		}()
 	}
 
+	// Disk quota watchdog: checks the filesystem holding the DB every 5
+	// minutes and prunes the oldest logs when usage exceeds the configured
+	// threshold. The config is re-read on every tick so enabling or changing
+	// the threshold takes effect without a restart.
+	go func() {
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			cfg, err := st.GetConfig(*dbPath)
+			if err != nil {
+				slog.Warn("disk quota config", "err", err)
+				continue
+			}
+			if cfg.DiskThresholdPct <= 0 {
+				continue
+			}
+			usage, deleted, err := st.ApplyDiskQuota(cfg.DiskThresholdPct)
+			if err != nil {
+				slog.Warn("disk quota", "err", err)
+				continue
+			}
+			if deleted > 0 {
+				slog.Info("disk quota applied", "usage_pct", usage,
+					"threshold_pct", cfg.DiskThresholdPct, "deleted", deleted)
+			} else if usage > float64(cfg.DiskThresholdPct) {
+				slog.Warn("disk over threshold but nothing pruned",
+					"usage_pct", usage, "threshold_pct", cfg.DiskThresholdPct)
+			}
+		}
+	}()
+
 	// Hourly rollup maintenance: folds newly inserted rows into agg_hour /
 	// agg_dim so the heavy long-window 系统概况 / 流量分析 panels can be served
 	// from roughly 1/20th of the rows instead of scanning `logs` for 60s.

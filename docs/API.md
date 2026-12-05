@@ -79,7 +79,7 @@ Go 单二进制:HTTP 服务同时托管 `/api/*` 与 `go:embed` 的静态 UI(`we
 
 ### 表 `kv`(配置/元数据,key TEXT PK, value TEXT)
 
-键:`http_addr`(如 `:8080`)、`retention_days`(默认 30)。
+键:`http_addr`(如 `:8080`)、`retention_days`(默认 30)、`disk_threshold_pct`(默认 0,即禁用;1-99 表示当数据库所在文件系统占用超过该百分比时后台自动删除最早的日志)。
 UDP 监听已由 `devices` 表驱动,**`listen_udp` 键仅作旧库迁移来源**。
 
 ## 2. 端点
@@ -195,15 +195,18 @@ log item 形状(与表列同名,含 `device`):
 删除用户。不能删除自己的账号(最后一个 admin 保护由 store 层保证)→ `400`。
 
 #### GET /api/config
-`{"http_addr":":8080","retention_days":30,"db_path":"./palog.db"}`
+`{"http_addr":":8080","retention_days":30,"disk_threshold_pct":0,"db_path":"./palog.db"}`
 (注意:已无 `listen_udp`,UDP 由 devices 表驱动。)
 
 #### PUT /api/config
-Body 同 GET 形状(可部分更新)。`retention_days` 热生效;`http_addr` 需重启(返回 `"restart_required":true` 提示)。
+Body 同 GET 形状(可部分更新)。`retention_days` 与 `disk_threshold_pct` 热生效;`http_addr` 需重启(返回 `"restart_required":true` 提示)。
 响应:更新后的完整 config。
 
 #### POST /api/maintenance/retention
 立即执行一次按 `retention_days` 清理。响应:`{"deleted": 123}`。
+
+#### POST /api/maintenance/disk
+立即执行一次磁盘占用检查。当 `disk_threshold_pct > 0` 且数据库所在文件系统占用超过阈值时,按日志 id 从 oldest 开始删除(并同步清理空桶的预聚合),再截断 WAL。响应:`{"usage_pct": 93.4, "threshold_pct": 90, "deleted": 12345, "enabled": true}`。`enabled` 为 `false` 表示阈值未配置(0),不会删除任何数据。
 
 ## 3. 静态 UI
 

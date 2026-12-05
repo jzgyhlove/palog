@@ -5,6 +5,21 @@
 **版本号规则**:末位 +1,逢十进位 —— `1.0.0 → 1.0.1 → … → 1.0.9 → 1.1.0 → … → 1.9.9 → 2.0.0`。
 当前版本见仓库根目录 [`VERSION`](VERSION),每次发布对应同名 git tag `vX.Y.Z`。
 
+## [1.0.7] - 2026-12-05
+
+### 新增
+- **磁盘占用阈值保护**:「系统管理 → 服务配置」新增「磁盘占用阈值(%)」配置项(`disk_threshold_pct`)。`0` = 禁用(默认);填入 `1-99` 后后台每 5 分钟检查一次数据库所在文件系统,一旦占用超过阈值即按日志 `id` 从 oldest 开始删除(并同步清理空桶的 `agg_hour` / `agg_dim`),再截断 WAL。SQLite 删除后页会被 freelist 复用,**主数据库文件不会自动缩小**——该功能的定位是**阻止数据库继续膨胀、避免写满磁盘**,而非立即释放已有空间;如需立即回收主文件体积,需离线执行 `VACUUM`。
+- `POST /api/maintenance/disk`:手动触发一次磁盘检查,返回 `{"usage_pct","threshold_pct","deleted","enabled"}`。
+- `store.Config` 新增 `DiskThresholdPct` 字段;`GetConfig` / `SetConfig` 同步持久化;`handleConfigPut` 对缺失该键的部分 PUT 自动沿用旧值(因为 `0` 是合法「禁用」值)。
+
+### 变更
+- 「立即执行保留期清理」按钮旁新增「检查磁盘并清理」按钮(`#c-disk-clean`),点击后 toast 当前占用百分比、阈值与删除条数;阈值未配置时给出明确提示。
+- `cmd/server/main.go` 新增 5 分钟磁盘巡检 goroutine,每次 tick 重新 `GetConfig` 读取阈值,因此**配置热生效,无需重启服务**。
+
+### 测试
+- `internal/store`: 新增 `TestDiskThresholdConfig`(配置 0/85 双向往返 + 0 不被误判为「未设置」)、`TestDiskUsagePct`、`TestPruneOldest`、`TestPruneOldestPrunesOnlyEmptyRollupBuckets`、`TestApplyDiskQuotaDisabledDoesNotDelete`、`TestApplyDiskQuotaOverThresholdPrunesOldest`。
+- `internal/api`: 新增 `TestDiskCleanupApi` 覆盖「阈值 0 不删除」与「阈值 1 清空种子行」两种形态。
+
 ## [1.0.6] - 2026-10-18
 
 ### 修复

@@ -157,6 +157,174 @@ func TestConfigAndRetention(t *testing.T) {
 	}
 }
 
+func TestDiskThresholdConfig(t *testing.T) {
+	s := openTest(t)
+	cfg, err := s.GetConfig("/tmp/x.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DiskThresholdPct != 0 {
+		t.Fatalf("default disk threshold = %d, want 0", cfg.DiskThresholdPct)
+	}
+	if err := s.SetConfig(Config{HTTPAddr: ":8080", RetentionDays: 30, DiskThresholdPct: 85}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = s.GetConfig("/tmp/x.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DiskThresholdPct != 85 {
+		t.Fatalf("disk threshold = %d, want 85", cfg.DiskThresholdPct)
+	}
+	// Zero is the legitimate "disabled" value and must round-trip rather
+	// than being treated as "unset".
+	if err := s.SetConfig(Config{HTTPAddr: ":8080", RetentionDays: 30, DiskThresholdPct: 0}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ = s.GetConfig("/tmp/x.db")
+	if cfg.DiskThresholdPct != 0 {
+		t.Fatalf("disabled threshold = %d, want 0", cfg.DiskThresholdPct)
+	}
+}
+
+func TestDiskUsagePct(t *testing.T) {
+	s := openTest(t)
+	u, err := s.DiskUsagePct()
+	if err != nil {
+		t.Fatalf("disk usage: %v", err)
+	}
+	if u < 0 || u > 100 {
+		t.Fatalf("usage=%f outside [0,100]", u)
+	}
+}
+
+func TestPruneOldest(t *testing.T) {
+	s := openTest(t)
+	now := time.Now().Unix()
+	entries := []Entry{
+		{RecvTS: now - 7200, Kind: "http", TS: now - 7200, Domain: "old1.example"},
+		{RecvTS: now - 7199, Kind: "http", TS: now - 7199, Domain: "old2.example"},
+		{RecvTS: now, Kind: "http", TS: now, Domain: "new.example"},
+	}
+	if err := s.InsertBatch(entries); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.pruneOldest(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("pruned %d rows, want 2", n)
+	}
+	total, items, err := s.Query(LogQuery{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 || len(items) != 1 {
+		t.Fatalf("remaining %d/%d, want 1", total, len(items))
+	}
+	if items[0].Domain != "new.example" {
+		t.Fatalf("remaining domain %q, want new.example", items[0].Domain)
+	}
+}
+
+func TestPruneOldestPrunesOnlyEmptyRollupBuckets(t *testing.T) {
+	s := openTest(t)
+	now := time.Now().Unix()
+	h1 := (now / 3600) * 3600
+	h2 := h1 - 3600
+	entries := []Entry{
+		{RecvTS: h2, Kind: "http", TS: h2},
+		{RecvTS: h2 + 10, Kind: "dnsquery", TS: h2 + 10},
+		{RecvTS: h1, Kind: "http", TS: h1},
+	}
+	if err := s.InsertBatch(entries); err != nil {
+		t.Fatal(err)
+	}
+	// Seed rollup buckets for both hours so we can verify the empty one is
+	// dropped while the one with surviving rows is kept.
+	for _, h := range []int64{h2, h1} {
+		if _, err := s.db.Exec("INSERT INTO agg_hour(hour,device,kind,n,bytes_in,bytes_out) VALUES(?,?,?,?,?,?)",
+			h, "*", "http", 1, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.Exec("INSERT INTO agg_dim(dim,device,value,hour,n,bytes) VALUES(?,?,?,?,?,?)",
+			"domain", "*", "example.com", h, 1, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := s.pruneOldest(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("pruned %d rows, want 2", n)
+	}
+	var ah, ad int
+	if err := s.db.QueryRow("SELECT count(*) FROM agg_hour WHERE hour=?", h2).Scan(&ah); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM agg_dim WHERE hour=?", h2).Scan(&ad); err != nil {
+		t.Fatal(err)
+	}
+	if ah != 0 || ad != 0 {
+		t.Fatalf("empty hour buckets remain: agg_hour=%d agg_dim=%d", ah, ad)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM agg_hour WHERE hour=?", h1).Scan(&ah); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM agg_dim WHERE hour=?", h1).Scan(&ad); err != nil {
+		t.Fatal(err)
+	}
+	if ah != 1 || ad != 1 {
+		t.Fatalf("non-empty hour buckets deleted: agg_hour=%d agg_dim=%d", ah, ad)
+	}
+}
+
+func TestApplyDiskQuotaDisabledDoesNotDelete(t *testing.T) {
+	s := openTest(t)
+	if err := s.InsertBatch(sampleEntries()); err != nil {
+		t.Fatal(err)
+	}
+	usage, deleted, err := s.ApplyDiskQuota(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 0 {
+		t.Fatalf("deleted=%d with threshold 0", deleted)
+	}
+	if usage < 0 || usage > 100 {
+		t.Fatalf("usage=%f", usage)
+	}
+	total, _, _ := s.Query(LogQuery{})
+	if total != 3 {
+		t.Fatalf("total=%d, want 3", total)
+	}
+}
+
+func TestApplyDiskQuotaOverThresholdPrunesOldest(t *testing.T) {
+	s := openTest(t)
+	now := time.Now().Unix()
+	if err := s.InsertBatch([]Entry{
+		{RecvTS: now - 10, Kind: "http", TS: now - 10, Domain: "old.example"},
+		{RecvTS: now, Kind: "http", TS: now, Domain: "new.example"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Any real filesystem is more than 1% full, so this must trigger.
+	_, deleted, err := s.ApplyDiskQuota(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 2 {
+		t.Fatalf("deleted=%d, want 2", deleted)
+	}
+	total, _, _ := s.Query(LogQuery{})
+	if total != 0 {
+		t.Fatalf("total=%d, want 0", total)
+	}
+}
+
 func TestStats(t *testing.T) {
 	s := openTest(t)
 	if err := s.InsertBatch(sampleEntries()); err != nil {

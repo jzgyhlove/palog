@@ -487,6 +487,52 @@ func TestAdminEndpoints(t *testing.T) {
 	resp.Body.Close()
 }
 
+func TestDiskCleanupApi(t *testing.T) {
+	ts, st := newTestServer(t)
+	atok, _ := login(t, ts, "admin", "adminpw")
+
+	// With the default threshold 0 the endpoint must report the usage but not
+	// prune anything.
+	resp := doAuth(t, "POST", ts.URL+"/api/maintenance/disk", atok, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("disk cleanup status %d: %s", resp.StatusCode, readAll(resp.Body))
+	}
+	out := decode[map[string]any](t, resp)
+	if out["enabled"] != false {
+		t.Fatalf("enabled = %v, want false", out["enabled"])
+	}
+	if deleted, _ := out["deleted"].(float64); deleted != 0 {
+		t.Fatalf("deleted = %v with threshold 0, want 0", out["deleted"])
+	}
+	if usage, _ := out["usage_pct"].(float64); usage < 0 || usage > 100 {
+		t.Fatalf("usage_pct = %v outside [0,100]", out["usage_pct"])
+	}
+	total, _, _ := st.Query(store.LogQuery{})
+	if total != 3 {
+		t.Fatalf("after disabled cleanup total = %d, want 3", total)
+	}
+
+	// Enabling the threshold below current usage must prune all seeded rows.
+	if err := st.SetConfig(store.Config{HTTPAddr: ":8080", RetentionDays: 30, DiskThresholdPct: 1}); err != nil {
+		t.Fatalf("set config: %v", err)
+	}
+	resp = doAuth(t, "POST", ts.URL+"/api/maintenance/disk", atok, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("disk cleanup (enabled) status %d: %s", resp.StatusCode, readAll(resp.Body))
+	}
+	out = decode[map[string]any](t, resp)
+	if out["enabled"] != true {
+		t.Fatalf("enabled = %v, want true", out["enabled"])
+	}
+	if deleted, _ := out["deleted"].(float64); deleted != 3 {
+		t.Fatalf("deleted = %v, want 3", out["deleted"])
+	}
+	total, _, _ = st.Query(store.LogQuery{})
+	if total != 0 {
+		t.Fatalf("after enabled cleanup total = %d, want 0", total)
+	}
+}
+
 func TestDevicesCRUDApi(t *testing.T) {
 	ts, _ := newTestServer(t)
 	atok, _ := login(t, ts, "admin", "adminpw")
