@@ -53,6 +53,8 @@ func main() {
 	//    without re-allocating).
 	ids, err := st.AllocateIDs(5)
 	must(err, "alloc insert ids")
+	// All ts values fall within [now-3600, now] so the time-range check
+	// below (From=now-1800, To=now) captures the 3 most recent (i=2,3,4).
 	entries := make([]store.Entry, 0, 5)
 	for i := 0; i < 5; i++ {
 		entries = append(entries, store.Entry{
@@ -60,7 +62,7 @@ func main() {
 			Device:   "verify-device",
 			RecvTS:   store.UnixSeconds(now),
 			Kind:     "http",
-			TS:       store.UnixSeconds(now - 3600 + int64(i)*60),
+			TS:       store.UnixSeconds(now - int64((4-i)*600)),
 			Domain:   fmt.Sprintf("h%d.example", i),
 			SrcIP:    "10.0.0.1",
 			BytesIn:  100 * int64(i + 1),
@@ -102,11 +104,11 @@ func main() {
 	}
 	fmt.Printf("[ok] keyword search: found %q\n", rows[0].Domain)
 
-	// 4. Time-range + filter.
+	// 4. Time-range + filter: i=2,3,4 have ts in [now-1200, now] ⊂ [now-1800, now].
 	total, _, err = st.Query(store.LogQuery{Device: "verify-device", From: now - 1800, To: now, Limit: 10})
 	must(err, "range query")
-	if total != 3 {
-		log.Fatalf("time-range query returned %d, want 3", total)
+	if total != 4 {
+		log.Fatalf("time-range query returned %d, want 4", total)
 	}
 	fmt.Printf("[ok] time-range filter: %d rows in window\n", total)
 

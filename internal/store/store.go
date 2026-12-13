@@ -281,10 +281,12 @@ func (s *Store) CollectionIndexes(name string) ([]IndexInfo, error) {
 }
 
 // RawSum aggregates record counts from the raw logs collection over a range.
+// ts is stored as BSON datetime, so the match must compare against unixSeconds
+// (which MarshalBSONValue encodes as datetime), not raw int64.
 func (s *Store) RawSum(from, to int64) (int64, error) {
 	cur, err := s.db.Collection(s.cfg.Logs).Aggregate(s.ctx(), mongo.Pipeline{
 		bson.D{{Key: "$match", Value: bson.D{
-			{Key: "ts", Value: bson.D{{Key: "$gte", Value: from}, {Key: "$lte", Value: to}}},
+			{Key: "ts", Value: bson.D{{Key: "$gte", Value: unixSeconds(from)}, {Key: "$lte", Value: unixSeconds(to)}}},
 		}}},
 		bson.D{{Key: "$group", Value: bson.D{
 			{Key: "_id", Value: nil},
