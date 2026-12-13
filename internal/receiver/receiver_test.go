@@ -24,6 +24,7 @@ func openTestStore(t *testing.T) *store.Store {
 	if err != nil {
 		t.Fatalf("store open: %v", err)
 	}
+	t.Cleanup(func() { _ = st.DropDatabase() })
 	return st
 }
 

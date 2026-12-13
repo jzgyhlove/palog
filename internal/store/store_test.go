@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
 func TestUnixSecondsBSONAndJSON(t *testing.T) {
@@ -384,6 +385,90 @@ func TestRollupTick(t *testing.T) {
 	}
 	if count == 0 {
 		t.Fatal("agg_hour empty after rollup")
+	}
+}
+
+func TestOfficialStatsRollupMatchesRaw(t *testing.T) {
+	s := openTest(t)
+	now := time.Now().Unix()
+	entries := []Entry{
+		{TS: UnixSeconds(now - 7200), RecvTS: UnixSeconds(now - 7200), Kind: "http", Device: "d1",
+			Domain: "a.test", SrcIP: "1.1.1.1", Appid: 23, BytesIn: 100, BytesOut: 50},
+		{TS: UnixSeconds(now - 3600), RecvTS: UnixSeconds(now - 3600), Kind: "dnsquery", Device: "d1",
+			Domain: "b.test", SrcIP: "2.2.2.2", Appid: -1, BytesIn: 200, BytesOut: 80},
+		{TS: UnixSeconds(now), RecvTS: UnixSeconds(now), Kind: "http", Device: "d2",
+			Domain: "a.test", DstIP: "3.3.3.3", Appid: 714, BytesIn: 300, BytesOut: 120},
+	}
+	if err := s.InsertBatch(entries); err != nil {
+		t.Fatal(err)
+	}
+	from, to := now-86400, now
+
+	before, err := s.OfficialStats(Counters{}, nil, from, to, true, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RollupTick(100); err != nil {
+		t.Fatal(err)
+	}
+
+	// The derived rollups must agree with the raw logs (core equivalence契约).
+	var rawN, rawBytes int64
+	cur, err := s.db.Collection(s.cfg.Logs).Aggregate(s.ctx(), mongo.Pipeline{
+		bson.D{{Key: "$group", Value: bson.D{
+			{Key: "_id", Value: nil},
+			{Key: "n", Value: bson.D{{Key: "$sum", Value: 1}}},
+			{Key: "b", Value: bson.D{{Key: "$sum", Value: bson.D{{Key: "$add", Value: bson.A{"$bytes_in", "$bytes_out"}}}}}},
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.Next(s.ctx()) {
+		var row struct {
+			N int64 `bson:"n"`
+			B int64 `bson:"b"`
+		}
+		if err := cur.Decode(&row); err != nil {
+			t.Fatal(err)
+		}
+		rawN, rawBytes = row.N, row.B
+	}
+	cur.Close(s.ctx())
+	var aggN, aggBytes int64
+	cur2, err := s.db.Collection(s.cfg.AggHour).Aggregate(s.ctx(), mongo.Pipeline{
+		bson.D{{Key: "$group", Value: bson.D{
+			{Key: "_id", Value: nil},
+			{Key: "n", Value: bson.D{{Key: "$sum", Value: "$n"}}},
+			{Key: "b", Value: bson.D{{Key: "$sum", Value: bson.D{{Key: "$add", Value: bson.A{"$bytes_in", "$bytes_out"}}}}}},
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur2.Next(s.ctx()) {
+		var row struct {
+			N int64 `bson:"n"`
+			B int64 `bson:"b"`
+		}
+		if err := cur2.Decode(&row); err != nil {
+			t.Fatal(err)
+		}
+		aggN, aggBytes = row.N, row.B
+	}
+	cur2.Close(s.ctx())
+	if aggN != rawN || aggBytes != rawBytes {
+		t.Fatalf("rollup mismatch: agg=%d/%d raw=%d/%d", aggN, aggBytes, rawN, rawBytes)
+	}
+
+	after, err := s.OfficialStats(Counters{}, nil, from, to, true, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := json.Marshal(before)
+	b, _ := json.Marshal(after)
+	if string(a) != string(b) {
+		t.Fatalf("official-stats changed after rollup:\nbefore=%s\nafter=%s", a, b)
 	}
 }
 

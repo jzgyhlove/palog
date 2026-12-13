@@ -232,6 +232,13 @@ func (s *Store) Close() error {
 	return s.client.Disconnect(context.Background())
 }
 
+// DropDatabase removes the isolated database used by integration tests.
+func (s *Store) DropDatabase() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return s.db.Drop(ctx)
+}
+
 // Ping verifies connectivity (used by health checks / tests).
 func (s *Store) Ping() error {
 	ctx, cancel := context.WithTimeout(context.Background(), s.qTimeout)

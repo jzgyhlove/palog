@@ -30,7 +30,7 @@ func newTestServer(t *testing.T) (*httptest.Server, *store.Store) {
 	if err != nil {
 		t.Fatalf("store open: %v", err)
 	}
-	t.Cleanup(func() { st.Close() })
+	t.Cleanup(func() { _ = st.DropDatabase(); _ = st.Close() })
 
 	if _, err := st.UpsertDevice(store.Device{Name: "fw-1", Port: 40200, Enabled: true}); err != nil {
 		t.Fatalf("device fw-1: %v", err)
