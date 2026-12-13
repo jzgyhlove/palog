@@ -239,6 +239,105 @@ func (s *Store) DropDatabase() error {
 	return s.db.Drop(ctx)
 }
 
+// CollectionIndexes lists the server-side indexes of a collection, for
+// deployment verification.
+func (s *Store) CollectionIndexes(name string) ([]IndexInfo, error) {
+	cur, err := s.db.Collection(name).Indexes().List(s.ctx())
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(s.ctx())
+	var out []IndexInfo
+	for cur.Next(s.ctx()) {
+		var raw bson.Raw
+		if err := cur.Decode(&raw); err != nil {
+			return nil, err
+		}
+		ix := IndexInfo{KeyPattern: map[string]int{}}
+		elems, err := raw.Elements()
+		if err != nil {
+			return nil, err
+		}
+		for _, el := range elems {
+			v := el.Value()
+			switch el.Key() {
+			case "name":
+				ix.Name = v.StringValue()
+			case "key":
+				// key is a document like {ts:1, id:-1}; parse via extended JSON.
+				if kdoc, ok := v.DocumentOK(); ok {
+					_ = json.Unmarshal([]byte(kdoc.String()), &ix.KeyPattern)
+				}
+			case "expireAfterSeconds":
+				if exp, ok := v.Int32OK(); ok {
+					e := exp
+					ix.ExpireAfter = &e
+				}
+			}
+		}
+		out = append(out, ix)
+	}
+	return out, cur.Err()
+}
+
+// RawSum aggregates record counts from the raw logs collection over a range.
+func (s *Store) RawSum(from, to int64) (int64, error) {
+	cur, err := s.db.Collection(s.cfg.Logs).Aggregate(s.ctx(), mongo.Pipeline{
+		bson.D{{Key: "$match", Value: bson.D{
+			{Key: "ts", Value: bson.D{{Key: "$gte", Value: from}, {Key: "$lte", Value: to}}},
+		}}},
+		bson.D{{Key: "$group", Value: bson.D{
+			{Key: "_id", Value: nil},
+			{Key: "n", Value: bson.D{{Key: "$sum", Value: 1}}},
+		}}},
+	})
+	if err != nil {
+		return 0, err
+	}
+	defer cur.Close(s.ctx())
+	var out struct {
+		N int64 `bson:"n"`
+	}
+	if cur.Next(s.ctx()) {
+		_ = cur.Decode(&out)
+	}
+	return out.N, nil
+}
+
+// RollupSum aggregates record counts from the agg_hour collection.
+func (s *Store) RollupSum(from, to int64) (int64, error) {
+	cur, err := s.db.Collection(s.cfg.AggHour).Aggregate(s.ctx(), mongo.Pipeline{
+		bson.D{{Key: "$group", Value: bson.D{
+			{Key: "_id", Value: nil},
+			{Key: "n", Value: bson.D{{Key: "$sum", Value: "$n"}}},
+		}}},
+	})
+	if err != nil {
+		return 0, err
+	}
+	defer cur.Close(s.ctx())
+	var out struct {
+		N int64 `bson:"n"`
+	}
+	if cur.Next(s.ctx()) {
+		_ = cur.Decode(&out)
+	}
+	return out.N, nil
+}
+
+// RollupAndRawSums returns (raw, rollup) record counts over [from, to].
+func (s *Store) RollupAndRawSums(from, to int64) (int64, int64, error) {
+	raw, err := s.RawSum(from, to)
+	if err != nil {
+		return 0, 0, err
+	}
+	agg, err := s.RollupSum(from, to)
+	if err != nil {
+		return 0, 0, err
+	}
+	return raw, agg, nil
+}
+
 // Ping verifies connectivity (used by health checks / tests).
 func (s *Store) Ping() error {
 	ctx, cancel := context.WithTimeout(context.Background(), s.qTimeout)

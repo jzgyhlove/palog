@@ -47,3 +47,11 @@ func unixSeconds(v int64) UnixSeconds { return UnixSeconds(v) }
 
 // hourBucket floors a Unix-second timestamp to its UTC hour.
 func hourBucket(ts int64) int64 { return (ts / 3600) * 3600 }
+
+// IndexInfo is one entry from Indexes().List(); ExpireAfter is non-nil for
+// TTL indexes and carries the retention in seconds.
+type IndexInfo struct {
+	Name        string         `bson:"name" json:"name"`
+	KeyPattern  map[string]int `bson:"key" json:"key"`
+	ExpireAfter *int32        `bson:"expireAfterSeconds" json:"expireAfterSeconds,omitempty"`
+}

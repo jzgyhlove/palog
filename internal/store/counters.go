@@ -51,3 +51,7 @@ func (s *Store) nextValue(key string) (int64, error) {
 	return out.Next, nil
 }
 
+// AllocateIDs exports nextIDs so external verification tooling can drive the
+// same batched counter reservation that InsertBatch uses.
+func (s *Store) AllocateIDs(n int) (int64, error) { return s.nextIDs(n) }
+
