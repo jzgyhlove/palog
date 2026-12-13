@@ -4,11 +4,14 @@ palog
 *.exe
 /dist/
 
-# local runtime data
+# local runtime data / secrets
 *.db
 *.db-wal
 *.db-shm
 /data/
+.env
+.env.local
+/tools/migrate_sqlite_to_mongo/migrate_sqlite_to_mongo
 
 # editor/OS noise
 .DS_Store

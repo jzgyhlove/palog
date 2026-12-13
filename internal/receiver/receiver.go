@@ -367,10 +367,10 @@ func (r *Receiver) enqueue(entries []store.Entry) {
 
 func entryFromRecord(rc parse.Record) store.Entry {
 	return store.Entry{
-		RecvTS:   time.Now().Unix(),
+		RecvTS:   store.UnixSeconds(time.Now().Unix()),
 		Kind:     parse.KindSess,
-		TS:       int64(rc.TS1),
-		TSEnd:    int64(rc.TS2),
+		TS:       store.UnixSeconds(rc.TS1),
+		TSEnd:    store.UnixSeconds(rc.TS2),
 		SrcIP:    rc.Src,
 		SrcPort:  rc.Sport,
 		DstIP:    rc.Dst,
@@ -392,9 +392,9 @@ func entryFromRecord(rc parse.Record) store.Entry {
 
 func entryFromText(tl parse.TextLog) store.Entry {
 	e := store.Entry{
-		RecvTS:  time.Now().Unix(),
+		RecvTS:  store.UnixSeconds(time.Now().Unix()),
 		Kind:    tl.Kind,
-		TS:      int64(tl.Epoch),
+		TS:      store.UnixSeconds(tl.Epoch),
 		SrcIP:   tl.SrcIP,
 		SrcPort: tl.SrcPort,
 		DstIP:   tl.DstIP,

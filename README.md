@@ -1,6 +1,6 @@
 # palog — Panabit 日志审计系统
 
-Go 单二进制实现的网络日志审计平台:接收 Panabit发送的日志,解析后写入 SQLite,并提供多用户 Web 控制台进行查询、统计与审计。
+Go 单二进制实现的网络日志审计平台:接收 Panabit发送的日志,解析后写入 MongoDB,并提供多用户 Web 控制台进行查询、统计与审计。
 
 无需外部数据库、无需 Node/Python 运行时,一个二进制 + 一个数据库文件即可运行。
 
@@ -21,13 +21,13 @@ Go 单二进制实现的网络日志审计平台:接收 Panabit发送的日志,�
 Panabit ──UDP──▶ palog  ├── UDP 监听器(receiver.reconcile 每秒同步设备表)
                         ├── 解析器(parse: 文本行 + PNB 二进制 TLV)
                         ├── 批处理写入(receiver.writerLoop → store.InsertBatch)
-                        ├── SQLite(单文件 ./palog.db)
+                        ├── MongoDB(logs/devices/users/sessions/config/agg_hour/agg_dim)
                         └── HTTP 服务(api: REST + go:embed 静态 UI)
 ```
 
 数据流:`UDP 包 → 解析 → 归一化 Entry → 批事务落库 → 查询/统计接口 → Web 控制台`
 
-**写入与查询隔离**:SQLite 连接池固定为单写连接(`SetMaxOpenConns(1)`),接收端以「每 100 条 / 200ms」批量提交事务以避免写竞争;启动时的 page-cache 预热(`store.Warmup`)在**独立只读连接**上运行、受 60s 超时约束,且每条预热语句都必须是走索引的 `SEARCH`(由 `TestWarmupProbesAreIndexBounded` 用 `EXPLAIN QUERY PLAN` 守住),保证预热既不会占用写连接、也不会退化为全表扫描而拖慢接收与接口。
+**高并发写入**:MongoDB 单一 `mongo.Client` 连接池(默认 100 连接),接收端以「每 100 条 / 200ms」批量 `InsertMany` 写入;日志 id 由 `counters` 集合 `$inc` **批量发号**(一次预留 100 个 id),对外仍是单调递增整数,前端与 API 契约完全不变。所有 TTL/复合索引在启动时幂等创建,MongoDB 自行管理缓存,无需 page-cache 预热。
 
 **长窗口预聚合(rollup)**:「系统概况 / 流量分析」的聚合另有一层按小时的派生表——`agg_hour` 记 `小时 + 设备 + 日志类型` 的条数与上下行字节,`agg_dim` 记 `小时` 上的域名 / 源 IP / IP 排名键 / 应用 ID 计数,`rollup_state` 记录折叠进度。后台 worker 每秒按 `logs.id` 单调推进,首次启动自动回填全部历史;`logs` 表及其全部索引不受影响,仍是唯一事实来源,预聚合丢失或落后都可按 id 重放重建(聚合可加,故重放幂等)。读取时**整点小时**取自预聚合表、窗口首尾**不完整的小时**取自 `logs`,两者在 Go 侧合并;落在信任边界之外的小时(临近折叠前沿,或低于 `MIN(hour)` 下界)会被**裁回**原始查询,而不是让整个窗口放弃预聚合——否则「最近 7 天」这类窗口结尾恰好在当前时刻的请求将永远用不上它(见 `store.clipRollupWindow`)。因此启用预聚合不会改变任何一个数字。数据保留清理会同步删除过期的小时桶。
 
@@ -54,21 +54,37 @@ go build -o palog ./cmd/server
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o palog-linux-amd64 -buildvcs=false ./cmd/server
 ```
 
-要求 Go ≥ 1.27(使用 Go 1.22+ 的 `http.ServeMux` 方法路由与 `go:embed`)。依赖仅有纯 Go 的 `modernc.org/sqlite`,无需 CGO。
+要求 Go ≥ 1.27(使用 Go 1.22+ 的 `http.ServeMux` 方法路由与 `go:embed`),以及一个可访问的 MongoDB(建议 6.0+)。Go 依赖仅有纯 Go 的官方 `go.mongodb.org/mongo-driver/v2`,无需 CGO。本地开发可执行 `docker compose up -d` 启动 MongoDB。
 
 ### 2. 运行
 
 ```bash
-./palog -db ./palog.db -http 0.0.0.0:8080
+# 先启动 MongoDB(本地开发)
+docker compose up -d
+
+# 连接配置全部来自环境变量(详见 .env.example)
+export PALOG_MONGO_URI=mongodb://127.0.0.1:27017
+export PALOG_MONGO_DB=palog
+./palog -http 0.0.0.0:8080
 ```
 
 参数:
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `-db` | `./palog.db` | SQLite 数据库路径 |
-| `-http` | 空(读库内配置) | HTTP 监听地址,覆盖 kv 配置 `http_addr`(默认 `:8080`) |
+| `-db` | 空 | **已废弃**,保留仅为兼容旧 systemd 单元;连接信息改用环境变量 |
+| `-http` | 空(读库内配置) | HTTP 监听地址,覆盖配置 `http_addr`(默认 `:8080`) |
 | `-admin-pw` | 自动生成 | 首次启动(无用户时)创建 admin 的初始密码 |
+
+关键环境变量(完整表见 `.env.example`):
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `PALOG_MONGO_URI` | `mongodb://127.0.0.1:27017` | MongoDB 连接串(支持副本集/认证) |
+| `PALOG_MONGO_DB` | `palog` | 数据库名;同时作为接口 `db_path` 字段返回 |
+| `PALOG_MONGO_POOL_SIZE` | `100` | 连接池大小 |
+| `PALOG_RETENTION_DAYS` | `30` | 初始 TTL 天数;Web 配置可热改(经 `collMod`) |
+| `PALOG_MONGO_DATA_DIR` | `.` | 磁盘占用检查所针对的 MongoDB 数据目录 |
 
 **首次启动**:当用户表为空时自动创建 `admin` 账号。若未指定 `-admin-pw`,程序会生成一个随机 16 位密码并**只打印一次**到日志,请登录后立即在「用户管理」中修改。
 
@@ -129,8 +145,9 @@ After=network.target
 Type=simple
 User=ubuntu
 WorkingDirectory=/opt/palog
+EnvironmentFile=-/etc/palog/palog.env
 EnvironmentFile=-/etc/palog/admin.env
-ExecStart=/opt/palog/palog -db /opt/palog/palog.db -http 0.0.0.0:8080 -admin-pw ${PALOG_ADMIN_PW}
+ExecStart=/opt/palog/palog -http 0.0.0.0:8080 -admin-pw ${PALOG_ADMIN_PW}
 Restart=always
 RestartSec=3
 LimitNOFILE=65535
@@ -234,7 +251,7 @@ bash deploy/e2e_check.sh <admin密码>
 │   ├── parse/                # PNB 日志解析(文本行 + 二进制 TLV)、golden 回归测试
 │   ├── receiver/             # UDP 监听、设备 reconcile、批量落库
 │   ├── api/                  # REST API + 鉴权中间件(RBAC/设备范围)
-│   └── store/                # SQLite 存储(devices/users/sessions/logs/kv + 按小时预聚合 agg_hour/agg_dim/rollup_state)
+│   └── store/                # MongoDB 存储(logs/devices/users/sessions/config + 按小时预聚合 agg_hour/agg_dim/rollup_state + TTL/复合索引)
 ├── web/                      # 前端(vanilla JS,go:embed 内嵌)
 ├── tools/diag_pcap/          # pcap 抓包诊断工具(解析成功率/错误分类)
 ├── deploy/                   # 部署脚本、systemd 单元、E2E 冒烟脚本
@@ -254,13 +271,15 @@ bash deploy/e2e_check.sh <admin密码>
 
 - **如何查看当前监听端口?** `curl -s http://127.0.0.1:8080/api/health` 返回 `listeners` 列表。
 
-- **忘记 admin 密码?** 无命令行重置;直接删除 `users` 表对应行后重启服务,将重新引导生成初始 admin(注意:会继续保留历史日志)。
+- **忘记 admin 密码?** 无命令行重置;删除 MongoDB `users` 集合中的 admin 文档后重启服务,将重新引导生成初始 admin(注意:会继续保留历史日志)。
 
 - **如何开启 HTTPS?** 「系统管理 → 服务配置」把协议改为 HTTPS,粘贴 PEM 证书链(站点证书 + 中间 CA)与匹配私钥,保存后重启服务生效;启用后二进制直接监听 TLS,无需 Nginx 等反代。
 
 - **如何开关登录验证码?** 「系统管理 → 服务配置」勾选/取消「启用登录验证码」并保存,即时生效,无需重启。
 
-- **磁盘占用率如何控制?** 「系统管理 → 服务配置」中的「磁盘占用阈值(%)」为 `0` 时不启用;填入 `1-99` 后后台每 5 分钟检查一次数据库所在文件系统,一旦超过阈值即按日志 `id` 从 oldest 开始删除并同步清理预聚合桶,再截断 WAL。SQLite 删除后页会被 freelist 复用,**主数据库文件不会自动缩小**,只有 `PRAGMA auto_vacuum=INCREMENTAL` 配合 `incremental_vacuum` 或离线 `VACUUM` 才能真正回收文件体积;因此该功能的作用是**阻止数据库继续膨胀、避免写满磁盘**,而非立即释放已有空间。手动立即执行点「检查磁盘并清理」。
+- **磁盘占用率如何控制?** 「系统管理 → 服务配置」中的「磁盘占用阈值(%)」为 `0` 时不启用;填入 `1-99` 后后台每 5 分钟检查一次 `PALOG_MONGO_DATA_DIR` 所在文件系统,一旦超过阈值即按日志 `id` 从 oldest 开始删除并同步清理预聚合桶。MongoDB 删除文档后 WiredTiger 会复用空间,主数据文件不会立即缩小;如需强制回收可对集合执行 `compact()`。另有一条 `logs.ts` TTL 索引按「数据保留天数」自动过期,后台每分钟运行,删除最多约 60 秒延迟。手动立即执行点「检查磁盘并清理」。
+
+- **如何迁移旧 SQLite 数据?** 使用独立工具:`cd tools/migrate_sqlite_to_mongo && go mod tidy && go run . -sqlite /opt/palog/palog.db -uri mongodb://127.0.0.1:27017 -db palog`。它分批复制日志并**保留原整数 id**,同时迁移配置/设备;迁移完成后必须重启服务,或确保 `counters.next` 已大于最大历史 id(工具会自动设置)。
 
 - **用户丢了两步验证设备 / 管理员被锁?** 任一 admin 在「用户管理」对该用户点「重置 2FA」(`PUT /api/users/{id}` 传 `{"reset_tfa":true}`),即可清空其 TOTP 密钥,下次登录重新绑定。
 

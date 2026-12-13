@@ -4,13 +4,28 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"path/filepath"
+	"os"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"palog/internal/store"
 )
+
+func openTestStore(t *testing.T) *store.Store {
+	t.Helper()
+	uri := os.Getenv("PALOG_MONGO_TEST_URI")
+	if uri == "" {
+		t.Skip("PALOG_MONGO_TEST_URI not set; start MongoDB via docker-compose to run receiver tests")
+	}
+	db := "palog_rx_test_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	st, err := store.Open(store.MongoConfigForTest(uri, db))
+	if err != nil {
+		t.Fatalf("store open: %v", err)
+	}
+	return st
+}
 
 // freeUDPPort grabs a free UDP port, then releases it so the receiver can bind it.
 func freeUDPPort(t *testing.T) int {
@@ -80,11 +95,7 @@ func listenerPort(t *testing.T, r *Receiver, device string) int {
 //	change port -> listener rebinds
 //	disable     -> listener stops
 func TestMultiDeviceLifecycle(t *testing.T) {
-	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "palog.db"))
-	if err != nil {
-		t.Fatalf("store open: %v", err)
-	}
+	st := openTestStore(t)
 	defer st.Close()
 
 	d1, err := st.UpsertDevice(store.Device{Name: "fw-1", Port: freeUDPPort(t), Enabled: true})
@@ -195,11 +206,7 @@ func TestMultiDeviceLifecycle(t *testing.T) {
 
 // TestNoDevicesStillServes ensures Run works with an empty device registry.
 func TestNoDevicesStillServes(t *testing.T) {
-	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "palog.db"))
-	if err != nil {
-		t.Fatalf("store open: %v", err)
-	}
+	st := openTestStore(t)
 	defer st.Close()
 
 	r := New(st, 16)
@@ -248,11 +255,7 @@ func TestStripPanabitHeader(t *testing.T) {
 // TestPanabitHeaderDeviceIngested proves a device that prepends the PANW header
 // (like the 40201 one) now lands rows instead of counting as an unknown kind.
 func TestPanabitHeaderDeviceIngested(t *testing.T) {
-	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "palog.db"))
-	if err != nil {
-		t.Fatalf("store open: %v", err)
-	}
+	st := openTestStore(t)
 	defer st.Close()
 
 	if _, err := st.UpsertDevice(store.Device{Name: "panw-1", Port: freeUDPPort(t), Enabled: true}); err != nil {

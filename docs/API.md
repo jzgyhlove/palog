@@ -9,9 +9,9 @@ Go 单二进制:HTTP 服务同时托管 `/api/*` 与 `go:embed` 的静态 UI(`we
 未带/无效 token → `401 {"error":"missing token"|"invalid or expired token"}`。
 普通用户被授权部分端点过滤其可访问设备;越权访问管理端点 → `403`。
 
-## 1. 数据模型(SQLite,单库文件,默认 `./palog.db`)
+## 1. 数据模型(MongoDB,默认数据库 `palog`;连接串与库名来自 `PALOG_MONGO_*` 环境变量)
 
-### 表 `devices`(多设备:每一台设备 = 一个命名 UDP 端口)
+### 集合 `devices`(多设备:每一台设备 = 一个命名 UDP 端口)
 
 | 列 | 类型 | 说明 |
 |---|---|---|
@@ -22,7 +22,7 @@ Go 单二进制:HTTP 服务同时托管 `/api/*` 与 `go:embed` 的静态 UI(`we
 
 旧版单端口库迁移:仅有历史日志数据的库自动创建默认设备 `panabit`(端口取 kv `listen_udp`,默认 40200),历史行 `device` 置为 `panabit`。
 
-### 表 `users`(多用户分权限)
+### 集合 `users`(多用户分权限)
 
 | 列 | 类型 | 说明 |
 |---|---|---|
@@ -35,7 +35,7 @@ Go 单二进制:HTTP 服务同时托管 `/api/*` 与 `go:embed` 的静态 UI(`we
 
 `GET /api/users` 永不返回 `pass_hash`。
 
-### 表 `sessions`
+### 集合 `sessions`
 
 | 列 | 类型 | 说明 |
 |---|---|---|
@@ -43,7 +43,7 @@ Go 单二进制:HTTP 服务同时托管 `/api/*` 与 `go:embed` 的静态 UI(`we
 | user_id | INTEGER | |
 | expires | INTEGER | Unix 秒,每日清理 |
 
-### 表 `logs`(统一日志表,文本与二进制记录均归一化写入,新增 `device` 列)
+### 集合 `logs`(统一日志表,文本与二进制记录均归一化写入,新增 `device` 列)
 
 | 列 | 类型 | 说明 |
 |---|---|---|
@@ -75,12 +75,18 @@ Go 单二进制:HTTP 服务同时托管 `/api/*` 与 `go:embed` 的静态 UI(`we
 | extra | TEXT | 未知 TLV 的 JSON 对象 {typeHex: valueHex},可空 |
 | raw | TEXT | 原始行 / 二进制记录 hex(排障用) |
 
-索引:`(ts)`,`(kind)`,`(src_ip)`,`(dst_ip)`,`(domain)`,`(device)`,`(ts,kind)`,`(ts,device)`,`(ts,appid)`。
+时间字段 `ts` / `recv_ts` / `ts_end` 在 MongoDB 中存为 **BSON datetime(ISODate)**,对外 JSON 仍为 Unix 秒整数。`_id` 为**自增整数**,对外暴露为 `id`(保持 API 契约)。
 
-### 表 `kv`(配置/元数据,key TEXT PK, value TEXT)
+索引(启动时幂等创建):
+- `{ts:1}` **TTL**(`expireAfterSeconds` = 保留天数 × 86400,可经 `collMod` 热改)
+- `{ts:-1,_id:-1}` / `{ts:1,_id:1}`(分页排序)
+- `{device:1,ts:-1}`、`{kind:1,ts:-1}`、`{src_ip:1,ts:-1}`、`{dst_ip:1,ts:-1}`、`{domain:1,ts:-1}`、`{appid:1,ts:-1}`、`{device:1,kind:1,ts:-1}`
+- 全文索引 `{raw,domain,host,path,user}`(关键词模糊搜索)
 
-键:`http_addr`(如 `:8080`)、`retention_days`(默认 30)、`disk_threshold_pct`(默认 0,即禁用;1-99 表示当数据库所在文件系统占用超过该百分比时后台自动删除最早的日志)。
-UDP 监听已由 `devices` 表驱动,**`listen_udp` 键仅作旧库迁移来源**。
+### 集合 `config`(单文档 `_id:"service"`)
+
+字段:`http_addr`(如 `:8080`)、`retention_days`(默认 30)、`disk_threshold_pct`(默认 0,即禁用;1-99 表示当 MongoDB 数据目录所在文件系统占用超过该百分比时后台自动删除最早的日志)、`tls`/`tls_cert`/`tls_key`/`captcha`。
+UDP 监听由 `devices` 集合驱动;旧库 `kv` 中的 `listen_udp` 仅在迁移工具中作为默认端口来源。
 
 ## 2. 端点
 
@@ -195,7 +201,7 @@ log item 形状(与表列同名,含 `device`):
 删除用户。不能删除自己的账号(最后一个 admin 保护由 store 层保证)→ `400`。
 
 #### GET /api/config
-`{"http_addr":":8080","retention_days":30,"disk_threshold_pct":0,"db_path":"./palog.db"}`
+`{"http_addr":":8080","retention_days":30,"disk_threshold_pct":0,"db_path":"palog"}` (`db_path` 现为 MongoDB 库名,保留该字段仅为兼容前端)
 (注意:已无 `listen_udp`,UDP 由 devices 表驱动。)
 
 #### PUT /api/config
@@ -206,7 +212,7 @@ Body 同 GET 形状(可部分更新)。`retention_days` 与 `disk_threshold_pct`
 立即执行一次按 `retention_days` 清理。响应:`{"deleted": 123}`。
 
 #### POST /api/maintenance/disk
-立即执行一次磁盘占用检查。当 `disk_threshold_pct > 0` 且数据库所在文件系统占用超过阈值时,按日志 id 从 oldest 开始删除(并同步清理空桶的预聚合),再截断 WAL。响应:`{"usage_pct": 93.4, "threshold_pct": 90, "deleted": 12345, "enabled": true}`。`enabled` 为 `false` 表示阈值未配置(0),不会删除任何数据。
+立即执行一次磁盘占用检查。当 `disk_threshold_pct > 0` 且 MongoDB 数据目录所在文件系统占用超过阈值时,按日志 id 从 oldest 开始删除(并同步清理空桶的预聚合)。响应:`{"usage_pct": 93.4, "threshold_pct": 90, "deleted": 12345, "enabled": true}`。`enabled` 为 `false` 表示阈值未配置(0),不会删除任何数据。
 
 ## 3. 静态 UI
 
@@ -223,7 +229,7 @@ palog/
   cmd/server/main.go         入口:flag 读 -db -http -admin-pw;启动 receiver(由 devices 表驱动)+ HTTP;
                              无用户时自动创建 admin(-admin-pw 指定或随机 16 位打印到日志)
   internal/parse/            文本 + 二进制解析(单测对 testdata/golden.json 逐字段比对)
-  internal/store/            SQLite(modernc.org/sqlite,纯 Go,免 CGO)+ 设备/用户/会话/迁移
+  internal/store/            MongoDB(官方 v2 驱动,纯 Go,免 CGO)+ TTL/复合索引 + 设备/用户/会话/预聚合
   internal/receiver/         每设备独立 UDP conn → parse → store 批量写(1s reconcile)
   internal/api/              REST 处理器(鉴权中间件 + 范围收敛)
   web/                       前端静态文件(go:embed)

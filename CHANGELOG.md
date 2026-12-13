@@ -5,6 +5,25 @@
 **版本号规则**:末位 +1,逢十进位 —— `1.0.0 → 1.0.1 → … → 1.0.9 → 1.1.0 → … → 1.9.9 → 2.0.0`。
 当前版本见仓库根目录 [`VERSION`](VERSION),每次发布对应同名 git tag `vX.Y.Z`。
 
+## [1.0.8] - 2026-12-13
+
+### 变更（重大）
+- **存储层从 SQLite 全面迁移到 MongoDB**(官方 `go.mongodb.org/mongo-driver/v2`)。移除 `modernc.org/sqlite` 及其整条依赖链;新增 `PALOG_MONGO_*` 环境变量配置连接 URI/库名/集合名/池大小/TTL 天数,启动时 `Ping` 验证、`Disconnect` 优雅关闭。
+- **API 契约零改动**:24 条路由、请求参数与返回 JSON 结构完全不变。日志/用户/设备 `id` 仍为**自增 int64 JSON number**——由 `counters` 集合 `$inc` **批量发号**(每 100 条一次),对外不暴露 ObjectId;时间字段在 BSON 中为 ISODate、JSON 中仍为 Unix 秒(`UnixSeconds` 自定义类型)。
+- **TTL 自动过期**:`logs.ts` 单字段 TTL 索引,`expireAfterSeconds` = 数据保留天数 × 86400;Web 配置修改保留天数时经 `collMod` 热更新。另有 `sessions.expires` TTL=0 索引自动清理过期令牌。
+- **复合索引**:启动时幂等创建 `{ts,-id}`、`{device,ts}`、`{kind,ts}`、`{src_ip,ts}`、`{dst_ip,ts}`、`{domain,ts}`、`{appid,ts}`、`{device,kind,ts}` 与全文索引;用户/设备/会话唯一索引。
+- **批量写入**:`InsertBatch` 改为 `InsertMany`,配合 counters 批量发号,规避全局发号热点。
+- **预聚合保留**:`agg_hour`/`agg_dim`/`rollup_state` 映射为 MongoDB 集合,通过 `$inc` + upsert 幂等推进;`rollup_state` 为单文档。
+- **磁盘配额**:`ApplyDiskQuota` 按 `_id` 从 oldest 删除,检查 `PALOG_MONGO_DATA_DIR` 所在文件系统,不再依赖 WAL checkpoint。
+- 新增 `docker-compose.yml`(本地 MongoDB 8.0)与 `.env.example`。
+- 新增一次性迁移工具 `tools/migrate_sqlite_to_mongo`(独立 Go module):分批复制历史日志并**保留原整数 id**,同步迁移配置与设备,自动推进 `counters.next`。
+- 文档全面更新:README 架构/快速开始/部署/FAQ、`docs/API.md` 数据模型与索引说明。
+- `main.go`:`-db` 废弃为 no-op(兼容旧 systemd),`Warmup` goroutine 移除(MongoDB 自管缓存)。
+
+### 测试
+- store/api/receiver 测试改为连接 `PALOG_MONGO_TEST_URI` 的隔离数据库;未设置时自动跳过,保证 `go test ./...` 在任意环境可运行。
+- `go build ./...`、`go vet ./...` 通过。
+
 ## [1.0.7] - 2026-12-05
 
 ### 新增

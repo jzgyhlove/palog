@@ -6,9 +6,11 @@ After=network.target
 Type=simple
 User=ubuntu
 WorkingDirectory=/opt/palog
-# 初始 admin 密码只存在服务器本地,不进 git;无用户时才生效
+# 连接信息与 admin 引导密码只存在服务器本地,不进 git
+EnvironmentFile=-/etc/palog/palog.env
 EnvironmentFile=-/etc/palog/admin.env
-ExecStart=/opt/palog/palog -db /opt/palog/palog.db -http 0.0.0.0:8080 -admin-pw ${PALOG_ADMIN_PW}
+# -db 保留为兼容空参数;连接信息全部来自上面的环境变量
+ExecStart=/opt/palog/palog -http 0.0.0.0:8080 -admin-pw ${PALOG_ADMIN_PW}
 Restart=always
 RestartSec=3
 # 波动大时静默 OOM 误杀日志刷屏

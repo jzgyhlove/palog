@@ -17,6 +17,12 @@ $adminPw = if ($env:PALOG_ADMIN_PW) { $env:PALOG_ADMIN_PW } else {
   -join (1..16 | ForEach-Object { $chars[(Get-Random -Maximum $chars.Length)] })
 }
 
+# MongoDB 连接信息: 优先环境变量, 否则默认本机 mongod
+$mongoUri = if ($env:PALOG_MONGO_URI) { $env:PALOG_MONGO_URI } else { "mongodb://127.0.0.1:27017" }
+$mongoDb = if ($env:PALOG_MONGO_DB) { $env:PALOG_MONGO_DB } else { "palog" }
+$retention = if ($env:PALOG_RETENTION_DAYS) { $env:PALOG_RETENTION_DAYS } else { "30" }
+$dataDir = if ($env:PALOG_MONGO_DATA_DIR) { $env:PALOG_MONGO_DATA_DIR } else { "/data/db" }
+
 function Rsh([string]$cmd) {
   & $plink -batch -ssh -hostkey $hk -pw $pw $hostport $cmd 2>&1
   if ($LASTEXITCODE -ne 0) { Write-Warning "remote exit=$LASTEXITCODE :: $cmd" }
@@ -26,8 +32,9 @@ Write-Host "[1/4] upload binary + unit"
 & $pscp -batch -hostkey $hk -pw $pw $bin "${hostport}:/tmp/palog" | Out-Null
 & $pscp -batch -hostkey $hk -pw $pw (Join-Path $PSScriptRoot "palog.service") "${hostport}:/tmp/palog.service" | Out-Null
 
-Write-Host "[2/4] install to /opt/palog + write admin env"
-Rsh "echo '$pw' | sudo -S -p '' mkdir -p /opt/palog /etc/palog && echo '$pw' | sudo -S -p '' install -m 755 /tmp/palog /opt/palog/palog && echo '$pw' | sudo -S -p '' install -m 644 /tmp/palog.service /etc/systemd/system/palog.service && echo 'PALOG_ADMIN_PW=$adminPw' | sudo -S -p '' tee /etc/palog/admin.env > /dev/null && echo '$pw' | sudo -S -p '' chmod 600 /etc/palog/admin.env"
+Write-Host "[2/4] install to /opt/palog + write env files"
+$envBody = "printf 'PALOG_MONGO_URI=$mongoUri`nPALOG_MONGO_DB=$mongoDb`nPALOG_RETENTION_DAYS=$retention`nPALOG_MONGO_DATA_DIR=$dataDir`n' | sudo -S -p '' tee /etc/palog/palog.env > /dev/null"
+Rsh "echo '$pw' | sudo -S -p '' mkdir -p /opt/palog /etc/palog && echo '$pw' | sudo -S -p '' install -m 755 /tmp/palog /opt/palog/palog && echo '$pw' | sudo -S -p '' install -m 644 /tmp/palog.service /etc/systemd/system/palog.service && echo '$pw' | $envBody && echo 'PALOG_ADMIN_PW=$adminPw' | sudo -S -p '' tee /etc/palog/admin.env > /dev/null && echo '$pw' | sudo -S -p '' chmod 600 /etc/palog/admin.env /etc/palog/palog.env"
 
 Write-Host "[3/4] enable + restart"
 Rsh "echo '$pw' | sudo -S -p '' systemctl daemon-reload && echo '$pw' | sudo -S -p '' systemctl enable palog && echo '$pw' | sudo -S -p '' systemctl restart palog"

@@ -6,7 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -20,7 +20,13 @@ import (
 // and two users (admin + scoped user).
 func newTestServer(t *testing.T) (*httptest.Server, *store.Store) {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	uri := os.Getenv("PALOG_MONGO_TEST_URI")
+	if uri == "" {
+		t.Skip("PALOG_MONGO_TEST_URI not set; start MongoDB via docker-compose to run API tests")
+	}
+	dbName := "palog_api_test_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	cfg := store.MongoConfigForTest(uri, dbName)
+	st, err := store.Open(cfg)
 	if err != nil {
 		t.Fatalf("store open: %v", err)
 	}
@@ -43,16 +49,16 @@ func newTestServer(t *testing.T) (*httptest.Server, *store.Store) {
 	// seed rows: 2 on fw-1, 1 on fw-2
 	now := time.Now().Unix()
 	rows := []store.Entry{
-		{Device: "fw-1", Kind: "dnsquery", TS: now, RecvTS: now, SrcIP: "10.0.0.1", DstIP: "8.8.8.8", DstPort: 53, Proto: 17, Domain: "a.fw1.test"},
-		{Device: "fw-1", Kind: "http", TS: now - 10, RecvTS: now, SrcIP: "10.0.0.1", DstIP: "1.2.3.4", DstPort: 80, Proto: 6, Host: "b.fw1.test", Method: "GET"},
-		{Device: "fw-2", Kind: "dnsquery", TS: now - 20, RecvTS: now, SrcIP: "10.0.0.2", DstIP: "9.9.9.9", DstPort: 53, Proto: 17, Domain: "c.fw2.test"},
+		{Device: "fw-1", Kind: "dnsquery", TS: store.UnixSeconds(now), RecvTS: store.UnixSeconds(now), SrcIP: "10.0.0.1", DstIP: "8.8.8.8", DstPort: 53, Proto: 17, Domain: "a.fw1.test"},
+		{Device: "fw-1", Kind: "http", TS: store.UnixSeconds(now - 10), RecvTS: store.UnixSeconds(now), SrcIP: "10.0.0.1", DstIP: "1.2.3.4", DstPort: 80, Proto: 6, Host: "b.fw1.test", Method: "GET"},
+		{Device: "fw-2", Kind: "dnsquery", TS: store.UnixSeconds(now - 20), RecvTS: store.UnixSeconds(now), SrcIP: "10.0.0.2", DstIP: "9.9.9.9", DstPort: 53, Proto: 17, Domain: "c.fw2.test"},
 	}
 	if err := st.InsertBatch(rows); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 
 	rx := receiver.New(st, 128)
-	srv := &Server{Store: st, RX: rx, Started: time.Now(), DBPath: "t.db"}
+	srv := &Server{Store: st, RX: rx, Started: time.Now(), DBPath: dbName}
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	return ts, st
@@ -171,13 +177,13 @@ func TestOfficialStats(t *testing.T) {
 	// seed a session row with known bytes and appid for ranking checks
 	now := time.Now().Unix()
 	if err := st.InsertBatch([]store.Entry{
-		{Device: "fw-1", Kind: "session", TS: now, RecvTS: now,
+		{Device: "fw-1", Kind: "session", TS: store.UnixSeconds(now), RecvTS: store.UnixSeconds(now),
 			SrcIP: "10.0.0.1", DstIP: "1.1.1.1", Proto: 6, Appid: 42,
 			BytesIn: 1000, BytesOut: 2000},
-		{Device: "fw-1", Kind: "session", TS: now, RecvTS: now,
+		{Device: "fw-1", Kind: "session", TS: store.UnixSeconds(now), RecvTS: store.UnixSeconds(now),
 			SrcIP: "10.0.0.2", DstIP: "2.2.2.2", Proto: 6, Appid: 42,
 			BytesIn: 5000, BytesOut: 6000},
-		{Device: "fw-1", Kind: "session", TS: now, RecvTS: now,
+		{Device: "fw-1", Kind: "session", TS: store.UnixSeconds(now), RecvTS: store.UnixSeconds(now),
 			SrcIP: "10.0.0.3", DstIP: "3.3.3.3", Proto: 6, Appid: 23,
 			BytesIn: 100, BytesOut: 200},
 	}); err != nil {
@@ -387,7 +393,7 @@ func TestLogsDefaultWindow(t *testing.T) {
 	// seed an old row (2h ago) alongside the recent seeds
 	old := time.Now().Add(-2 * time.Hour).Unix()
 	if err := st.InsertBatch([]store.Entry{
-		{Device: "fw-1", Kind: "dnsquery", TS: old, RecvTS: old, SrcIP: "10.0.0.9", DstIP: "8.8.8.8", DstPort: 53, Proto: 17, Domain: "old.fw1.test"},
+		{Device: "fw-1", Kind: "dnsquery", TS: store.UnixSeconds(old), RecvTS: store.UnixSeconds(old), SrcIP: "10.0.0.9", DstIP: "8.8.8.8", DstPort: 53, Proto: 17, Domain: "old.fw1.test"},
 	}); err != nil {
 		t.Fatalf("seed old row: %v", err)
 	}

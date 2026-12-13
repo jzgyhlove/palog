@@ -1,5 +1,5 @@
 // Command server is the palog daemon: multi-device Panabit PNB log receiver
-// + SQLite storage + multi-user web console, all in one binary.
+// + MongoDB storage + multi-user web console, all in one binary.
 package main
 
 import (
@@ -21,7 +21,9 @@ import (
 )
 
 func main() {
-	dbPath := flag.String("db", "./palog.db", "sqlite database path")
+	// -db is kept as a deprecated no-op so existing systemd units keep
+	// starting; all connection settings come from PALOG_MONGO_* env vars.
+	_ = flag.String("db", "", "deprecated: MongoDB is configured via PALOG_MONGO_* env vars")
 	httpAddr := flag.String("http", "", "HTTP listen address (overrides kv config)")
 	adminPw := flag.String("admin-pw", "", "initial admin password (only used when no users exist yet); auto-generated if empty")
 	flag.Parse()
@@ -30,14 +32,18 @@ func main() {
 		Level: slog.LevelInfo,
 	})))
 
-	st, err := store.Open(*dbPath)
+	mongoCfg := store.MongoConfigFromEnv()
+	st, err := store.Open(mongoCfg)
 	if err != nil {
 		slog.Error("open store", "err", err)
 		os.Exit(1)
 	}
 	defer st.Close()
 
-	cfg, err := st.GetConfig(*dbPath)
+	// config.db_path is kept in the response for API compatibility; it now
+	// reports the MongoDB database name instead of a SQLite file path.
+	dbPath := mongoCfg.Database
+	cfg, err := st.GetConfig(dbPath)
 	if err != nil {
 		slog.Error("read config", "err", err)
 		os.Exit(1)
@@ -78,16 +84,8 @@ func main() {
 		slog.Info("app dictionary loaded", "entries", n)
 	}
 
-	// Prime the SQLite page cache while the HTTP server already accepts
-	// requests. On large tables the warmup GROUP BYs take minutes of CPU,
-	// which must not block startup (a blocked main goroutine also stalls
-	// the graceful-shutdown drain of the UDP reader). Only log on error:
-	// a slow warmup is not a failure mode, requests just run uncached.
-	go func() {
-		if err := st.Warmup(); err != nil {
-			slog.Warn("store warmup", "err", err)
-		}
-	}()
+	// MongoDB manages its own cache; no page-cache warmup is needed. The
+	// receiver starts accepting packets immediately.
 
 	rx := receiver.New(st, 4096)
 	go func() {
@@ -98,7 +96,7 @@ func main() {
 	}()
 
 	started := time.Now()
-	srv := &api.Server{Store: st, RX: rx, Started: started, DBPath: *dbPath}
+	srv := &api.Server{Store: st, RX: rx, Started: started, DBPath: dbPath}
 	httpSrv := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           srv.Handler(),
@@ -173,11 +171,13 @@ func main() {
 				return
 			case <-ticker.C:
 			}
-			cfg, err := st.GetConfig(*dbPath)
+			cfg, err := st.GetConfig(dbPath)
 			if err != nil {
 				slog.Warn("disk quota config", "err", err)
 				continue
 			}
+			// Re-sync the TTL index in case a previous collMod failed.
+			_ = st.UpdateRetentionTTL(cfg.RetentionDays)
 			if cfg.DiskThresholdPct <= 0 {
 				continue
 			}
