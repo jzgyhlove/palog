@@ -18,7 +18,6 @@ import (
 	"log"
 	"os"
 	"strconv"
-	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -29,10 +28,10 @@ import (
 type logDoc struct {
 	ID       int64             `bson:"_id"`
 	Device   string            `bson:"device"`
-	RecvTS   time.Time         `bson:"recv_ts"`
+	RecvTS   int64            `bson:"recv_ts"`
 	Kind     string            `bson:"kind"`
-	TS       time.Time         `bson:"ts"`
-	TSEnd    time.Time         `bson:"ts_end"`
+	TS       int64            `bson:"ts"`
+	TSEnd    int64            `bson:"ts_end"`
 	SrcIP    string            `bson:"src_ip"`
 	SrcPort  int               `bson:"src_port"`
 	DstIP    string            `bson:"dst_ip"`
@@ -102,18 +101,14 @@ func main() {
 		var docs []interface{}
 		for rows.Next() {
 			var d logDoc
-			var recv, ts, tsEnd int64
 			var counters, extra string
-			if err := rows.Scan(&d.ID, &d.Device, &recv, &d.Kind, &ts, &tsEnd, &d.SrcIP,
+			if err := rows.Scan(&d.ID, &d.Device, &d.RecvTS, &d.Kind, &d.TS, &d.TSEnd, &d.SrcIP,
 				&d.SrcPort, &d.DstIP, &d.DstPort, &d.Proto, &d.MAC, &d.Iface, &d.Iface2,
 				&d.Appid, &d.Domain, &d.Host, &d.Path, &d.Method, &d.User, &d.BytesIn,
 				&d.BytesOut, &counters, &d.Flags, &d.RecType, &extra, &d.Raw); err != nil {
 				rows.Close()
 				log.Fatalf("scan: %v", err)
 			}
-			d.RecvTS = time.Unix(recv, 0).UTC()
-			d.TS = time.Unix(ts, 0).UTC()
-			d.TSEnd = time.Unix(tsEnd, 0).UTC()
 			d.Counters = parseIntSlice(counters)
 			d.Extra = parseStringMap(extra)
 			docs = append(docs, d)
@@ -205,6 +200,8 @@ func migrateKV(ctx context.Context, sdb *sql.DB, db *mongo.Database) error {
 			if n, err := strconv.Atoi(v); err == nil {
 				cfg["retention_days"] = n
 			}
+		case "db_path":
+			cfg["db_path"] = v
 		case "disk_threshold_pct":
 			if n, err := strconv.Atoi(v); err == nil {
 				cfg["disk_threshold_pct"] = n
