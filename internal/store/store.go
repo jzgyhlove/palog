@@ -361,24 +361,55 @@ func normalizeEntry(e *Entry) {
 	}
 }
 
-// InsertBatch writes a batch with pre-allocated monotonic ids in one InsertMany.
+// InsertBatch writes a batch of entries in one InsertMany.
+//
+// By default it reserves n monotonic ids from the counters collection
+// (one $inc per call) and assigns them to entries whose ID is still zero.
+// Callers that have already pre-reserved ids via AllocateIDs (the high-rate
+// path, typically in batches of 100) set e.ID beforehand so the global
+// counter is not a write hotspot; those entries are written with the
+// pre-assigned ids and are not re-allocated.
+//
+// A partial batch (some IDs set, some zero) is an error: it would silently
+// mix pre-reserved and freshly-allocated sequences and corrupt monotonic
+// ordering. Either pre-allocate for the whole batch or let InsertBatch do
+// it.
 func (s *Store) InsertBatch(entries []Entry) error {
 	if len(entries) == 0 {
 		return nil
 	}
-	base, err := s.nextIDs(len(entries))
-	if err != nil {
-		return err
+	preAlloc := false
+	for i := range entries {
+		if entries[i].ID != 0 {
+			preAlloc = true
+			break
+		}
+	}
+	if preAlloc {
+		// All-or-nothing: mixing pre-reserved and zero-valued IDs would
+		// corrupt the id sequence.
+		for i := range entries {
+			if entries[i].ID == 0 {
+				return fmt.Errorf("entry[%d] has no pre-allocated _id; either pre-allocate every entry or none", i)
+			}
+		}
+	} else {
+		base, err := s.nextIDs(len(entries))
+		if err != nil {
+			return err
+		}
+		for i := range entries {
+			entries[i].ID = base + int64(i)
+		}
 	}
 	docs := make([]interface{}, len(entries))
 	for i := range entries {
 		e := entries[i]
-		e.ID = base + int64(i)
 		docs[i] = &e
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	_, err = s.db.Collection(s.cfg.Logs).InsertMany(ctx, docs)
+	_, err := s.db.Collection(s.cfg.Logs).InsertMany(ctx, docs)
 	return err
 }
 

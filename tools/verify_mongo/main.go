@@ -48,7 +48,9 @@ func main() {
 	fmt.Printf("[ok] counters: alloc sequence %d..%d, %d..%d, %d..%d\n",
 		first, first+99, second, second+99, third, third+99)
 
-	// 2. Batch insert with the reserved ids (mirrors InsertBatch semantics).
+	// 2. Batch insert with the reserved ids (pre-allocated path: the
+	//    caller drives AllocateIDs, InsertBatch writes the given ids
+	//    without re-allocating).
 	ids, err := st.AllocateIDs(5)
 	must(err, "alloc insert ids")
 	entries := make([]store.Entry, 0, 5)
@@ -65,16 +67,32 @@ func main() {
 			BytesOut: 50 * int64(i + 1),
 		})
 	}
-	must(st.InsertBatch(entries), "insert batch")
+	must(st.InsertBatch(entries), "insert batch (pre-allocated)")
+	// The counter must now be exactly ids+5 (no double-allocation).
+	nextAfter, err := st.AllocateIDs(1)
+	must(err, "alloc check")
+	if nextAfter != ids+5 {
+		log.Fatalf("counter advanced by more than the pre-allocated range: pre=%d next=%d", ids, nextAfter)
+	}
 	total, rows, err := st.Query(store.LogQuery{Device: "verify-device", Limit: 100})
 	must(err, "query")
 	if total != 5 || len(rows) != 5 {
 		log.Fatalf("query returned total=%d rows=%d, want 5/5", total, len(rows))
 	}
-	if rows[0].ID != ids {
-		log.Fatalf("query order broken: first id %d, want %d", rows[0].ID, ids)
+	// Default order: ts desc, _id desc → first row is the newest (largest ts,
+	// largest id within that ts). Our ts range spans an hour but ids are
+	// monotonic with ts, so the newest ts wins regardless of id tie-break.
+	if rows[0].ID != ids+4 {
+		log.Fatalf("query order broken: first id %d, want %d (newest ts, largest id)", rows[0].ID, ids+4)
 	}
-	fmt.Printf("[ok] insert+query: %d rows, ids %d..%d, default order new->old\n", total, rows[4].ID, rows[0].ID)
+	// Ascending: oldest ts first; ids are monotonic with ts so the smallest
+	// ts carries the smallest id.
+	_, ascRows, err := st.Query(store.LogQuery{Device: "verify-device", Order: "asc", Limit: 100})
+	must(err, "asc query")
+	if ascRows[0].ID != ids {
+		log.Fatalf("asc order broken: first id %d, want %d (oldest ts, smallest id)", ascRows[0].ID, ids)
+	}
+	fmt.Printf("[ok] insert+query: %d rows, ids %d..%d, default=desc / asc=asc\n", total, ascRows[0].ID, rows[0].ID)
 
 	// 3. Keyword search.
 	total, rows, err = st.Query(store.LogQuery{Q: "h3.example", Limit: 10})
