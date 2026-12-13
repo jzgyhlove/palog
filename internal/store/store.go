@@ -216,9 +216,23 @@ func Open(cfg MongoConfig) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{client: client, db: db, cfg: cfg, qTimeout: qTimeout}
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.ConnectTO)
+
+	// Read retention_days from config collection if available, so TTL index
+	// matches the persisted setting and avoids IndexOptionsConflict on restart.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	var cfgDoc struct {
+		RetentionDays int `bson:"retention_days"`
+	}
+	if err := db.Collection(cfg.Config).FindOne(ctx, bson.D{{Key: "_id", Value: "service"}}).Decode(&cfgDoc); err == nil && cfgDoc.RetentionDays > 0 {
+		cfg.RetentionDays = cfgDoc.RetentionDays
+	}
+	cancel()
+
+	// Use a longer timeout for index creation (15 min) since logs collection
+	// can have millions of documents and 11 indexes including a text index.
+	indexCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
-	if err := ensureIndexes(ctx, db, cfg); err != nil {
+	if err := ensureIndexes(indexCtx, db, cfg); err != nil {
 		_ = client.Disconnect(context.Background())
 		return nil, err
 	}

@@ -467,12 +467,12 @@ func (s *Server) cacheKeyFor(prefix string, scope []string) string {
 }
 
 func (s *Server) cacheGet(prefix string, scope []string, ttl time.Duration) (interface{}, bool) {
+	s.cacheMu.RLock()
 	if s.cache == nil {
 		s.cache = map[string]statsCacheEntry{}
 	}
-	s.cacheMu.RLock()
-	defer s.cacheMu.RUnlock()
 	e, ok := s.cache[s.cacheKeyFor(prefix, scope)]
+	s.cacheMu.RUnlock()
 	if !ok {
 		return nil, false
 	}
@@ -483,11 +483,10 @@ func (s *Server) cacheGet(prefix string, scope []string, ttl time.Duration) (int
 }
 
 func (s *Server) cacheSet(prefix string, scope []string, body interface{}) {
+	s.cacheMu.Lock()
 	if s.cache == nil {
 		s.cache = map[string]statsCacheEntry{}
 	}
-	s.cacheMu.Lock()
-	defer s.cacheMu.Unlock()
 	// Prune expired entries to bound memory.
 	now := time.Now()
 	for k, e := range s.cache {
@@ -496,6 +495,7 @@ func (s *Server) cacheSet(prefix string, scope []string, body interface{}) {
 		}
 	}
 	s.cache[s.cacheKeyFor(prefix, scope)] = statsCacheEntry{at: now, body: body}
+	s.cacheMu.Unlock()
 }
 
 func contains(list []string, v string) bool {

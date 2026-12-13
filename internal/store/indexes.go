@@ -46,7 +46,6 @@ func ensureIndexes(ctx context.Context, db *mongo.Database, cfg MongoConfig) err
 		{cfg.Users, mongo.IndexModel{Keys: bson.D{{Key: "username", Value: 1}}, Options: options.Index().SetUnique(true).SetName("uq_username")}},
 		{cfg.Devices, mongo.IndexModel{Keys: bson.D{{Key: "name", Value: 1}}, Options: options.Index().SetUnique(true).SetName("uq_name")}},
 		{cfg.Devices, mongo.IndexModel{Keys: bson.D{{Key: "port", Value: 1}}, Options: options.Index().SetUnique(true).SetName("uq_port")}},
-		{cfg.Sessions, mongo.IndexModel{Keys: bson.D{{Key: "token", Value: 1}}, Options: options.Index().SetUnique(true).SetName("uq_token")}},
 		{cfg.Sessions, mongo.IndexModel{Keys: bson.D{{Key: "expires", Value: 1}}, Options: options.Index().SetName("ttl_expires").SetExpireAfterSeconds(0)}},
 		{cfg.AggHour, mongo.IndexModel{Keys: bson.D{{Key: "hour", Value: -1}, {Key: "device", Value: 1}, {Key: "kind", Value: 1}}, Options: options.Index().SetUnique(true).SetName("uq_hour_device_kind")}},
 		{cfg.AggHour, mongo.IndexModel{Keys: bson.D{{Key: "hour", Value: 1}}, Options: options.Index().SetName("idx_hour")}},
