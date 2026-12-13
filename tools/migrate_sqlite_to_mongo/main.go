@@ -18,6 +18,7 @@ import (
 	"log"
 	"os"
 	"strconv"
+	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -28,10 +29,10 @@ import (
 type logDoc struct {
 	ID       int64             `bson:"_id"`
 	Device   string            `bson:"device"`
-	RecvTS   int64            `bson:"recv_ts"`
+	RecvTS   time.Time         `bson:"recv_ts"`
 	Kind     string            `bson:"kind"`
-	TS       int64            `bson:"ts"`
-	TSEnd    int64            `bson:"ts_end"`
+	TS       time.Time         `bson:"ts"`
+	TSEnd    time.Time         `bson:"ts_end"`
 	SrcIP    string            `bson:"src_ip"`
 	SrcPort  int               `bson:"src_port"`
 	DstIP    string            `bson:"dst_ip"`
@@ -102,13 +103,17 @@ func main() {
 		for rows.Next() {
 			var d logDoc
 			var counters, extra string
-			if err := rows.Scan(&d.ID, &d.Device, &d.RecvTS, &d.Kind, &d.TS, &d.TSEnd, &d.SrcIP,
+			var recvTS, ts, tsEnd int64
+			if err := rows.Scan(&d.ID, &d.Device, &recvTS, &d.Kind, &ts, &tsEnd, &d.SrcIP,
 				&d.SrcPort, &d.DstIP, &d.DstPort, &d.Proto, &d.MAC, &d.Iface, &d.Iface2,
 				&d.Appid, &d.Domain, &d.Host, &d.Path, &d.Method, &d.User, &d.BytesIn,
 				&d.BytesOut, &counters, &d.Flags, &d.RecType, &extra, &d.Raw); err != nil {
 				rows.Close()
 				log.Fatalf("scan: %v", err)
 			}
+			d.RecvTS = time.Unix(recvTS, 0).UTC()
+			d.TS = time.Unix(ts, 0).UTC()
+			d.TSEnd = time.Unix(tsEnd, 0).UTC()
 			d.Counters = parseIntSlice(counters)
 			d.Extra = parseStringMap(extra)
 			docs = append(docs, d)
