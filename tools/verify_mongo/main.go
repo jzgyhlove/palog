@@ -112,15 +112,22 @@ func main() {
 	}
 	fmt.Printf("[ok] time-range filter: %d rows in window\n", total)
 
-	// 5. Rollup equivalence: raw sum must equal rollup sum after a tick,
-	//    and OfficialStats must be stable across the tick.
-	rawSum, aggSum, err := st.RollupAndRawSums(now-86400, now)
+	// 5. Rollup equivalence: before a tick, raw has 5 records and rollup is
+	//    empty (0). After a tick, rollup must equal raw. OfficialStats
+	//    must be stable across the tick (reads raw, not the rollup cache).
+	rawSum, preAgg, err := st.RollupAndRawSums(now-86400, now)
 	must(err, "rollup check")
-	if aggSum != rawSum {
-		log.Fatalf("rollup/raw mismatch before tick: rollup=%d raw=%d", aggSum, rawSum)
+	if rawSum != 5 {
+		log.Fatalf("raw sum=%d, want 5", rawSum)
+	}
+	if preAgg != 0 {
+		log.Fatalf("rollup sum before tick=%d, want 0 (no tick yet)", preAgg)
 	}
 	before, err := st.OfficialStats(store.Counters{}, nil, now-86400, now, true, true, false)
 	must(err, "official stats before")
+	if before.Traffic.TotalRecords != 5 {
+		log.Fatalf("official stats total_records before=%d, want 5", before.Traffic.TotalRecords)
+	}
 	if _, err := st.RollupTick(1000); err != nil {
 		must(err, "rollup tick")
 	}
@@ -135,11 +142,8 @@ func main() {
 		log.Fatalf("official stats total_records changed: %d -> %d",
 			before.Traffic.TotalRecords, after.Traffic.TotalRecords)
 	}
-	if before.Traffic.TotalRecords != 5 {
-		log.Fatalf("official stats total_records=%d, want 5", before.Traffic.TotalRecords)
-	}
 	fmt.Printf("[ok] rollup equivalence: raw=%d rollup=%d (pre), rollup=%d (post tick), official-stats stable\n",
-		rawSum, aggSum, aggSum2)
+		rawSum, preAgg, aggSum2)
 
 	// 6. Indexes: print the actual server-side indexes so the deployment
 	//    report has a concrete record.
@@ -148,7 +152,11 @@ func main() {
 		must(err, "list indexes "+name)
 		fmt.Printf("[index] %s:\n", name)
 		for _, ix := range ixs {
-			fmt.Printf("    %-32s expire=%v\n", ix.Name, ix.ExpireAfter)
+			expireStr := "none"
+			if ix.ExpireAfter != nil {
+				expireStr = fmt.Sprintf("%d", *ix.ExpireAfter)
+			}
+			fmt.Printf("    %-32s expire=%s\n", ix.Name, expireStr)
 		}
 	}
 
