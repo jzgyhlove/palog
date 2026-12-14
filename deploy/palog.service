@@ -10,7 +10,9 @@ WorkingDirectory=/opt/palog
 EnvironmentFile=-/etc/palog/palog.env
 EnvironmentFile=-/etc/palog/admin.env
 # -db 保留为兼容空参数;连接信息全部来自上面的环境变量
-ExecStart=/opt/palog/palog -http 0.0.0.0:8080 -admin-pw ${PALOG_ADMIN_PW}
+# http 监听地址优先读命令行/env PALOG_HTTP_ADDR,否则回退到数据库配置;
+# 不在此处硬编码 -http,避免覆盖 Web 控制台里改过的端口。
+ExecStart=/opt/palog/palog -admin-pw ${PALOG_ADMIN_PW}
 Restart=always
 RestartSec=3
 # 波动大时静默 OOM 误杀日志刷屏

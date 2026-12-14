@@ -24,13 +24,22 @@ func main() {
 	// -db is kept as a deprecated no-op so existing systemd units keep
 	// starting; all connection settings come from PALOG_MONGO_* env vars.
 	_ = flag.String("db", "", "deprecated: MongoDB is configured via PALOG_MONGO_* env vars")
-	httpAddr := flag.String("http", "", "HTTP listen address (overrides kv config)")
+	httpAddr := flag.String("http", "", "HTTP listen address (overrides env and kv config)")
 	adminPw := flag.String("admin-pw", "", "initial admin password (only used when no users exist yet); auto-generated if empty")
 	flag.Parse()
 
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 	})))
+
+	// Environment variables are the deployment-friendly fallback; explicit
+	// command-line flags still take precedence.
+	if *httpAddr == "" {
+		*httpAddr = os.Getenv("PALOG_HTTP_ADDR")
+	}
+	if *adminPw == "" {
+		*adminPw = os.Getenv("PALOG_ADMIN_PW")
+	}
 
 	mongoCfg := store.MongoConfigFromEnv()
 	st, err := store.Open(mongoCfg)

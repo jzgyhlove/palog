@@ -4,15 +4,20 @@ package store
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 
 	"golang.org/x/sys/windows"
 )
 
 // diskUsagePct reports the used percentage of the filesystem containing path.
-// GetDiskFreeSpaceExW requires a directory, so pass the parent.
+// PALOG_MONGO_DATA_DIR is a directory; only strip to its parent when the path
+// actually points at a file.
 func diskUsagePct(path string) (float64, error) {
-	dir := filepath.Dir(path)
+	dir := path
+	if fi, err := os.Stat(path); err == nil && !fi.IsDir() {
+		dir = filepath.Dir(path)
+	}
 	p, err := windows.UTF16PtrFromString(dir)
 	if err != nil {
 		return 0, err

@@ -19,11 +19,18 @@ func statsFilter(devices []string, from, to int64) bson.D {
 	} else if len(devices) > 1 {
 		f = append(f, bson.E{Key: "device", Value: bson.D{{Key: "$in", Value: devices}}})
 	}
+	// Merge both bounds into a single "ts" key. Emitting two "ts" elements in
+	// bson.D creates duplicate keys in the BSON document; MongoDB then keeps
+	// only the last one, silently dropping the other bound.
+	tsRange := bson.D{}
 	if from > 0 {
-		f = append(f, bson.E{Key: "ts", Value: bson.D{{Key: "$gte", Value: unixSeconds(from)}}})
+		tsRange = append(tsRange, bson.E{Key: "$gte", Value: unixSeconds(from)})
 	}
 	if to > 0 {
-		f = append(f, bson.E{Key: "ts", Value: bson.D{{Key: "$lte", Value: unixSeconds(to)}}})
+		tsRange = append(tsRange, bson.E{Key: "$lte", Value: unixSeconds(to)})
+	}
+	if len(tsRange) > 0 {
+		f = append(f, bson.E{Key: "ts", Value: tsRange})
 	}
 	return f
 }
@@ -41,15 +48,18 @@ func (s *Store) Stats(c Counters, uptime time.Duration, devices []string) (*Stat
 		out.Devices = d
 	}
 	now := time.Now().Unix()
-	ctx, cancel := context.WithTimeout(context.Background(), s.qTimeout)
+	// Stats runs several aggregates; give it a dedicated generous deadline
+	// instead of the short per-query timeout used for point lookups.
+	ctx, cancel := context.WithTimeout(context.Background(), aggTimeout)
 	defer cancel()
 	coll := s.db.Collection(s.cfg.Logs)
+	lastHourFilter := statsFilter(devices, now-3600, 0)
 
 	var total struct {
 		N int64 `bson:"n"`
 	}
 	curCount, err := coll.Aggregate(ctx, mongo.Pipeline{
-		bson.D{{Key: "$match", Value: statsFilter(devices, now-3600, 0)}},
+		bson.D{{Key: "$match", Value: lastHourFilter}},
 		bson.D{{Key: "$count", Value: "n"}},
 	})
 	if err != nil {
@@ -98,6 +108,60 @@ func (s *Store) Stats(c Counters, uptime time.Duration, devices []string) (*Stat
 		out.Hourly = append(out.Hourly, HourCount{
 			Hour: time.Unix(h, 0).UTC().Format(time.RFC3339), Count: buckets[h],
 		})
+	}
+
+	// Fill the remaining dashboard fields that the SQLite implementation
+	// populated over the same near-1h window. Each is an index-bounded group;
+	// failures are non-fatal so the core counters always render.
+	out.ByKind, _ = groupCounts(ctx, coll, mongo.Pipeline{
+		bson.D{{Key: "$match", Value: lastHourFilter}},
+		bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$kind"}, {Key: "n", Value: bson.D{{Key: "$sum", Value: 1}}}}}},
+	})
+	out.ByDevice, _ = groupCounts(ctx, coll, mongo.Pipeline{
+		bson.D{{Key: "$match", Value: lastHourFilter}},
+		bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$device"}, {Key: "n", Value: bson.D{{Key: "$sum", Value: 1}}}}}},
+	})
+	for _, p := range []struct {
+		col string
+		dst *[]CountValue
+	}{{"domain", &out.TopDomains}, {"src_ip", &out.TopSrcIP}} {
+		f := append(bson.D{}, lastHourFilter...)
+		f = append(f, bson.E{Key: p.col, Value: bson.D{{Key: "$ne", Value: ""}}})
+		m, err := groupCounts(ctx, coll, mongo.Pipeline{
+			bson.D{{Key: "$match", Value: f}},
+			bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$" + p.col}, {Key: "n", Value: bson.D{{Key: "$sum", Value: 1}}}}}},
+			bson.D{{Key: "$sort", Value: bson.D{{Key: "n", Value: -1}}}},
+			bson.D{{Key: "$limit", Value: 10}},
+		})
+		if err == nil {
+			*p.dst = topCounts(m, 10)
+		}
+	}
+	if curRec, err := coll.Find(ctx, lastHourFilter, options.Find().
+		SetSort(bson.D{{Key: "ts", Value: -1}, {Key: "_id", Value: -1}}).SetLimit(10)); err == nil {
+		var rows []Entry
+		if err := curRec.All(ctx, &rows); err == nil {
+			for i := range rows {
+				normalizeEntry(&rows[i])
+			}
+			out.Recent = rows
+		}
+		curRec.Close(ctx)
+	}
+	if out.ByKind == nil {
+		out.ByKind = map[string]int64{}
+	}
+	if out.ByDevice == nil {
+		out.ByDevice = map[string]int64{}
+	}
+	if out.TopDomains == nil {
+		out.TopDomains = []CountValue{}
+	}
+	if out.TopSrcIP == nil {
+		out.TopSrcIP = []CountValue{}
+	}
+	if out.Recent == nil {
+		out.Recent = []Entry{}
 	}
 	return out, nil
 }
@@ -354,13 +418,11 @@ func (s *Store) OfficialStats(c Counters, devices []string, from, to int64, full
 	out.IPRanking = topPairs(r.ipRank, 20)
 	out.AppRanking = appRankingFromCounts(r.appRank, 20)
 	out.Recent = r.recent
-	if from > 0 && to > 0 {
-		out.Traffic.LastHour = r.traffic.Total
-		out.Security.LastHour = r.traffic.Total
-	} else {
-		out.Traffic.LastHour = r.traffic.Total
-		out.Security.LastHour = r.traffic.Total
-	}
+	// Traffic.LastHour mirrors the current window total for API compatibility;
+	// a separately time-based count would jitter at the trailing-hour boundary
+	// between rollup ticks. Keep both fields consistent.
+	out.Traffic.LastHour = r.traffic.Total
+	out.Security.LastHour = r.traffic.Total
 	return out, nil
 }
 

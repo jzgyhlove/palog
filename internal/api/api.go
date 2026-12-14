@@ -199,11 +199,7 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 }
 
 func (s *Server) counters() store.Counters {
-	return store.Counters{
-		Packets:     s.RX.Packets,
-		Records:     s.RX.Records,
-		ParseErrors: s.RX.ParseErrors,
-	}
+	return s.RX.Counters()
 }
 
 /* ---------------- auth handlers ---------------- */
@@ -341,14 +337,15 @@ func publicUser(u *store.User) map[string]interface{} {
 /* ---------------- data handlers ---------------- */
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	packets, records, parseErrors, dropped := s.RX.Snapshot()
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":           true,
 		"version":      palog.Version,
 		"uptime_sec":   int64(time.Since(s.Started).Seconds()),
-		"packets":      s.RX.Packets,
-		"records":      s.RX.Records,
-		"parse_errors": s.RX.ParseErrors,
-		"dropped":      s.RX.Dropped,
+		"packets":      packets,
+		"records":      records,
+		"parse_errors": parseErrors,
+		"dropped":      dropped,
 		"listeners":    s.RX.Listeners(),
 	})
 }
@@ -659,12 +656,13 @@ func (s *Server) handleDevicesPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
 		return
 	}
-	if _, err := s.Store.UpsertDevice(d); err != nil {
+	created, err := s.Store.UpsertDevice(d)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	slog.Info("device upsert", "name", d.Name, "port", d.Port, "enabled", d.Enabled)
-	writeJSON(w, http.StatusOK, map[string]interface{}{"device": d})
+	slog.Info("device upsert", "name", created.Name, "port", created.Port, "enabled", created.Enabled)
+	writeJSON(w, http.StatusOK, map[string]interface{}{"device": created})
 }
 
 func (s *Server) handleDevicesDelete(w http.ResponseWriter, r *http.Request) {

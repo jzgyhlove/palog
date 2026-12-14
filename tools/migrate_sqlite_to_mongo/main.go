@@ -138,6 +138,12 @@ func main() {
 		if err := migrateDevices(ctx, sdb, db); err != nil {
 			log.Fatal(err)
 		}
+		if err := migrateUsers(ctx, sdb, db); err != nil {
+			log.Fatal(err)
+		}
+		if err := migrateSessions(ctx, sdb, db); err != nil {
+			log.Fatal(err)
+		}
 	}
 
 	// Reserve ids beyond the migrated rows so new inserts do not collide.
@@ -146,6 +152,26 @@ func main() {
 		options.UpdateOne().SetUpsert(true))
 	if err != nil {
 		log.Fatalf("counter: %v", err)
+	}
+	// Devices and users use their own id sequences; without advancing these
+	// the first new device/user reuses an existing _id and fails with E11000.
+	for _, key := range []string{"devices", "users"} {
+		var top struct {
+			ID int64 `bson:"_id"`
+		}
+		err := db.Collection(key).FindOne(ctx, bson.D{},
+			options.FindOne().SetSort(bson.D{{Key: "_id", Value: -1}})).Decode(&top)
+		if err != nil {
+			// Empty collection: leave counter untouched (defaults to 0).
+			continue
+		}
+		_, err = db.Collection("counters").UpdateOne(ctx,
+			bson.D{{Key: "_id", Value: key}},
+			bson.D{{Key: "$set", Value: bson.D{{Key: "next", Value: top.ID}}}},
+			options.UpdateOne().SetUpsert(true))
+		if err != nil {
+			log.Fatalf("counter %s: %v", key, err)
+		}
 	}
 	log.Printf("complete. next log id will be %d", lastID+1)
 }
@@ -248,6 +274,59 @@ func migrateDevices(ctx context.Context, sdb *sql.DB, db *mongo.Database) error 
 		return nil
 	}
 	_, err = db.Collection("devices").InsertMany(ctx, docs)
+	return err
+}
+
+func migrateUsers(ctx context.Context, sdb *sql.DB, db *mongo.Database) error {
+	rows, err := sdb.QueryContext(ctx, "SELECT id, username, pass_hash, role, devices, created_at, tfa_required, tfa_secret FROM users")
+	if err != nil {
+		return fmt.Errorf("users: %w", err)
+	}
+	defer rows.Close()
+	var docs []interface{}
+	for rows.Next() {
+		var id, createdAt int64
+		var username, passHash, role, devices, tfaSecret string
+		var tfaRequired int
+		if err := rows.Scan(&id, &username, &passHash, &role, &devices, &createdAt, &tfaRequired, &tfaSecret); err != nil {
+			return err
+		}
+		docs = append(docs, bson.M{
+			"_id": id, "username": username, "pass_hash": passHash,
+			"role": role, "devices": devices, "created_at": createdAt,
+			"tfa_required": tfaRequired != 0, "tfa_secret": tfaSecret,
+		})
+	}
+	if len(docs) == 0 {
+		return nil
+	}
+	_, err = db.Collection("users").InsertMany(ctx, docs)
+	return err
+}
+
+func migrateSessions(ctx context.Context, sdb *sql.DB, db *mongo.Database) error {
+	rows, err := sdb.QueryContext(ctx, "SELECT token, user_id, expires FROM sessions")
+	if err != nil {
+		return fmt.Errorf("sessions: %w", err)
+	}
+	defer rows.Close()
+	var docs []interface{}
+	for rows.Next() {
+		var token string
+		var userID int64
+		var expires int64 // unix seconds -> BSON datetime
+		if err := rows.Scan(&token, &userID, &expires); err != nil {
+			return err
+		}
+		docs = append(docs, bson.M{
+			"_id": token, "user_id": userID,
+			"expires": time.Unix(expires, 0).UTC(),
+		})
+	}
+	if len(docs) == 0 {
+		return nil
+	}
+	_, err = db.Collection("sessions").InsertMany(ctx, docs)
 	return err
 }
 

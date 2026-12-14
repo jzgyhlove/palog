@@ -2,6 +2,7 @@
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -60,28 +61,23 @@ func (s *Store) RollupLag() (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	// Read the newest _id via the primary-key index instead of scanning the
+	// whole logs collection with $group/$max.
 	var res struct {
-		Max int64 `bson:"m"`
+		ID int64 `bson:"_id"`
 	}
-	cur, err := s.db.Collection(s.cfg.Logs).Aggregate(s.ctx(), mongo.Pipeline{
-		bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: nil}, {Key: "m", Value: bson.D{{Key: "$max", Value: "$_id"}}}}}},
-	})
+	err = s.db.Collection(s.cfg.Logs).FindOne(s.ctx(), bson.D{},
+		options.FindOne().SetSort(bson.D{{Key: "_id", Value: -1}})).Decode(&res)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return 0, nil
+	}
 	if err != nil {
 		return 0, err
 	}
-	defer cur.Close(s.ctx())
-	if cur.Next(s.ctx()) {
-		if err := cur.Decode(&res); err != nil {
-			return 0, err
-		}
-	}
-	if err := cur.Err(); err != nil {
-		return 0, err
-	}
-	if res.Max <= last {
+	if res.ID <= last {
 		return 0, nil
 	}
-	return res.Max - last, nil
+	return res.ID - last, nil
 }
 
 // RollupTick folds up to budget new rows into the derived hour/dim aggregates.
@@ -149,28 +145,38 @@ func (s *Store) RollupTick(budget int) (int, error) {
 		}
 	}
 
+	// Submit all hour/dim upserts in two bulk writes instead of one RPC per
+	// key. A single slow network round-trip per update could otherwise push the
+	// batch past its deadline, leaving last_id unadvanced and replaying the
+	// same $inc deltas on the next tick (double counting).
+	hourModels := make([]mongo.WriteModel, 0, len(hours))
 	for k, v := range hours {
-		_, err := s.db.Collection(s.cfg.AggHour).UpdateOne(ctx,
-			bson.D{
+		hourModels = append(hourModels, mongo.NewUpdateOneModel().
+			SetFilter(bson.D{
 				{Key: "hour", Value: k.hour}, {Key: "device", Value: k.device}, {Key: "kind", Value: k.kind},
-			},
-			bson.D{{Key: "$inc", Value: bson.D{
+			}).
+			SetUpdate(bson.D{{Key: "$inc", Value: bson.D{
 				{Key: "n", Value: v[0]}, {Key: "bytes_in", Value: v[1]}, {Key: "bytes_out", Value: v[2]},
-			}}},
-			options.UpdateOne().SetUpsert(true))
-		if err != nil {
+			}}}).
+			SetUpsert(true))
+	}
+	if len(hourModels) > 0 {
+		if _, err := s.db.Collection(s.cfg.AggHour).BulkWrite(ctx, hourModels); err != nil {
 			return 0, fmt.Errorf("agg_hour: %w", err)
 		}
 	}
+	dimModels := make([]mongo.WriteModel, 0, len(dims))
 	for k, v := range dims {
-		_, err := s.db.Collection(s.cfg.AggDim).UpdateOne(ctx,
-			bson.D{
+		dimModels = append(dimModels, mongo.NewUpdateOneModel().
+			SetFilter(bson.D{
 				{Key: "dim", Value: k.dim}, {Key: "device", Value: k.device},
 				{Key: "value", Value: k.value}, {Key: "hour", Value: k.hour},
-			},
-			bson.D{{Key: "$inc", Value: bson.D{{Key: "n", Value: v[0]}, {Key: "bytes", Value: v[1]}}}},
-			options.UpdateOne().SetUpsert(true))
-		if err != nil {
+			}).
+			SetUpdate(bson.D{{Key: "$inc", Value: bson.D{{Key: "n", Value: v[0]}, {Key: "bytes", Value: v[1]}}}}).
+			SetUpsert(true))
+	}
+	if len(dimModels) > 0 {
+		if _, err := s.db.Collection(s.cfg.AggDim).BulkWrite(ctx, dimModels); err != nil {
 			return 0, fmt.Errorf("agg_dim: %w", err)
 		}
 	}

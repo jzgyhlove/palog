@@ -92,11 +92,20 @@ func TestInsertAndQuery(t *testing.T) {
 	if total != 3 || len(items) != 3 {
 		t.Fatalf("total=%d items=%d, want 3/3", total, len(items))
 	}
-	if items[0].ID == 0 || items[1].ID != items[0].ID+1 {
-		t.Fatalf("ids not monotonic: %+v", items)
+	// Default order is ts desc, then _id desc. session has the oldest ts so
+	// it comes last; the two "now" rows come first ordered by _id desc.
+	if len(items) == 0 || items[0].ID == 0 {
+		t.Fatalf("bad default query: %+v", items)
 	}
-	if items[0].Domain != "" || items[2].Kind != "session" {
+	if items[len(items)-1].Kind != "session" {
 		t.Fatalf("unexpected order: %+v", items)
+	}
+	seen := map[int64]bool{}
+	for _, it := range items {
+		if it.ID == 0 || seen[it.ID] {
+			t.Fatalf("bad/duplicate id %d in %+v", it.ID, items)
+		}
+		seen[it.ID] = true
 	}
 	// filters
 	for _, tc := range []struct {
@@ -107,7 +116,7 @@ func TestInsertAndQuery(t *testing.T) {
 		{LogQuery{SrcIP: "10.10.10.222"}, 2},
 		{LogQuery{Domain: "edr.syslog.top"}, 2},
 		{LogQuery{Q: "ehtracker"}, 1},
-		{LogQuery{Order: "asc", Limit: 2}, 2},
+		{LogQuery{Order: "asc"}, 3}, // count is the full match count, independent of limit/order
 	} {
 		n, _, err := s.Query(tc.q)
 		if err != nil || n != tc.want {
@@ -291,6 +300,10 @@ func TestUsers(t *testing.T) {
 	if err != nil || got == nil || !CheckPassword(got.PassHash, "adminpw") {
 		t.Fatalf("lookup: %+v %v", got, err)
 	}
+	// Cannot delete the only admin while it is still an admin.
+	if err := s.DeleteUser(u.ID); err == nil {
+		t.Fatal("last admin deletion should fail")
+	}
 	if err := s.UpdateUser(u.ID, RoleUser, "fw-1", "newpass"); err != nil {
 		t.Fatal(err)
 	}
@@ -298,12 +311,7 @@ func TestUsers(t *testing.T) {
 	if got.Role != RoleUser || !CheckPassword(got.PassHash, "newpass") {
 		t.Fatalf("update: %+v", got)
 	}
-	if err := s.DeleteUser(u.ID); err == nil {
-		t.Fatal("last admin deletion should fail")
-	}
-	if _, err := s.CreateUser(User{Username: "admin2", Role: RoleAdmin}, "pw"); err != nil {
-		t.Fatal(err)
-	}
+	// After demotion it is a regular user, so deletion succeeds.
 	if err := s.DeleteUser(u.ID); err != nil {
 		t.Fatal(err)
 	}

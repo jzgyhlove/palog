@@ -445,8 +445,7 @@ func (s *Store) buildFilter(q LogQuery) bson.D {
 	}
 	if q.Device != "" {
 		f = append(f, bson.E{Key: "device", Value: q.Device})
-	}
-	if len(q.Devices) == 1 {
+	} else if len(q.Devices) == 1 {
 		f = append(f, bson.E{Key: "device", Value: q.Devices[0]})
 	} else if len(q.Devices) > 1 {
 		f = append(f, bson.E{Key: "device", Value: bson.D{{Key: "$in", Value: q.Devices}}})
@@ -460,15 +459,19 @@ func (s *Store) buildFilter(q LogQuery) bson.D {
 			bson.D{{Key: "raw", Value: rx}},
 		}})
 	}
-	from := q.From
-	if from == 0 {
-		from = time.Now().Unix() - 7*86400
+	// Only add a lower bound when the caller supplied one. The API layer
+	// defaults an absent ?from to the last hour; from=0 explicitly means
+	// "all history" and must not be rewritten here (see api.handleLogs).
+	rangeF := bson.D{}
+	if q.From > 0 {
+		rangeF = append(rangeF, bson.E{Key: "$gte", Value: unixSeconds(q.From)})
 	}
-	rangeF := bson.D{{Key: "$gte", Value: unixSeconds(from)}}
 	if q.To > 0 {
 		rangeF = append(rangeF, bson.E{Key: "$lte", Value: unixSeconds(q.To)})
 	}
-	f = append(f, bson.E{Key: "ts", Value: rangeF})
+	if len(rangeF) > 0 {
+		f = append(f, bson.E{Key: "ts", Value: rangeF})
+	}
 	return f
 }
 
@@ -621,11 +624,49 @@ func (s *Store) UpsertDevice(d Device) (Device, error) {
 			return d, err
 		}
 		if old.Name != d.Name {
-			_, err = s.db.Collection(s.cfg.Logs).UpdateMany(s.ctx(),
+			// Keep every collection that stores a device name in sync:
+			// raw logs, hourly/dimension pre-aggregates and user permissions.
+			logsColl := s.db.Collection(s.cfg.Logs)
+			_, err = logsColl.UpdateMany(s.ctx(),
 				bson.D{{Key: "device", Value: old.Name}},
 				bson.D{{Key: "$set", Value: bson.D{{Key: "device", Value: d.Name}}}})
 			if err != nil {
 				return d, err
+			}
+			for _, name := range []string{s.cfg.AggHour, s.cfg.AggDim} {
+				_, err = s.db.Collection(name).UpdateMany(s.ctx(),
+					bson.D{{Key: "device", Value: old.Name}},
+					bson.D{{Key: "$set", Value: bson.D{{Key: "device", Value: d.Name}}}})
+				if err != nil {
+					return d, err
+				}
+			}
+			// Authorized devices are stored as a comma-separated string. Replace
+			// the exact old name in the list, skipping wildcards/admins.
+			cur, err := s.db.Collection(s.cfg.Users).Find(s.ctx(), bson.D{
+				{Key: "devices", Value: bson.D{{Key: "$ne", Value: "*"}}},
+			})
+			if err == nil {
+				var users []User
+				if err := cur.All(s.ctx(), &users); err == nil {
+					for _, u := range users {
+						parts := strings.Split(u.Devices, ",")
+						changed := false
+						for i := range parts {
+							if strings.TrimSpace(parts[i]) == old.Name {
+								parts[i] = d.Name
+								changed = true
+							}
+						}
+						if changed {
+							joined := strings.Join(parts, ",")
+							_, _ = s.db.Collection(s.cfg.Users).UpdateOne(s.ctx(),
+								bson.D{{Key: "_id", Value: u.ID}},
+								bson.D{{Key: "$set", Value: bson.D{{Key: "devices", Value: joined}}}})
+						}
+					}
+				}
+				cur.Close(s.ctx())
 			}
 		}
 		return d, nil

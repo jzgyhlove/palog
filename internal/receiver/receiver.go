@@ -87,6 +87,23 @@ func New(s *store.Store, chSize int) *Receiver {
 	}
 }
 
+// Counters atomically snapshots the ingest counters. The individual fields
+// are written with atomic.AddInt64 by the reader goroutines, so callers (the
+// API handlers) must read them atomically too to avoid a data race.
+func (r *Receiver) Counters() store.Counters {
+	return store.Counters{
+		Packets:     atomic.LoadInt64(&r.Packets),
+		Records:     atomic.LoadInt64(&r.Records),
+		ParseErrors: atomic.LoadInt64(&r.ParseErrors),
+	}
+}
+
+// Snapshot is Counters plus the dropped count for the health endpoint.
+func (r *Receiver) Snapshot() (packets, records, parseErrors, dropped int64) {
+	return atomic.LoadInt64(&r.Packets), atomic.LoadInt64(&r.Records),
+		atomic.LoadInt64(&r.ParseErrors), atomic.LoadInt64(&r.Dropped)
+}
+
 // Done is closed once Run has fully drained and returned.
 func (r *Receiver) Done() <-chan struct{} { return r.doneCh }
 
